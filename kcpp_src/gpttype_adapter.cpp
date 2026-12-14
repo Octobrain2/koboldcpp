@@ -28,10 +28,12 @@
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <thread>
 
 #include "utils.h"
+#include "webp_image.h"
 #include "llmutils.h"
 #include "kcpp_src/kcpp_backend.h"
 
@@ -95,6 +97,33 @@ int last_draft_failed = 0;
 stop_reason last_stop_reason = stop_reason::INVALID;
 std::vector<std::string> generated_tokens;
 static int continuous_batching_slots = 0;
+static int64_t batch_kv_token_budget = 0;
+static constexpr int batch_checkpoint_prompt_tail = 32;
+static common_context_seq_rm_type batch_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+static int32_t batch_swa_size = 0;
+
+struct BatchPrefixCache
+{
+    int slot = -1;
+    int n_past = 0;
+    std::vector<llama_token> tokens;
+    common_prompt_checkpoint checkpoint{};
+
+    bool valid() const
+    {
+        return slot >= 0 && n_past > 0 && tokens.size() == (size_t) n_past;
+    }
+
+    void reset()
+    {
+        slot = -1;
+        n_past = 0;
+        tokens.clear();
+        checkpoint.clear();
+    }
+};
+
+static BatchPrefixCache batch_prefix_cache;
 
 llama_grammar *  grammar = nullptr; //currently used grammar
 llama_grammar_parser parsed_grammar;
@@ -190,14 +219,13 @@ static std::map<int,std::vector<int>> antislop_banned_token_ids; //first is the 
 static int savestate_limit = 0;
 static std::vector<savestate_data> savestates;
 static const int smartcache_rnn_lifeboat_min_prompt_tokens = 2048;
-static const int smartcache_rnn_lifeboat_percent = 65;
+static const int smartcache_rnn_lifeboat_percent = 70;
 static const int smartcache_rnn_lifeboat_extra_slot_min_user_slots = 4;
 
 extern bool kcpp_permit_any_repack;
 extern bool kcpp_pipeline_parallelism;
 extern bool OldBPETokenizerMode;
 extern int kcpp_extra_swa_padding;
-extern int kcpp_active_swa_size;
 
 inline bool IsNanCheck(float f)
 {
@@ -225,6 +253,21 @@ inline bool LogitsDuplicated(std::vector<float> & arr1, std::vector<float> & arr
 
 static inline void log_callback_off(ggml_log_level level, const char* text, void*) {
     return;
+}
+
+static ggml_log_callback kcpp_original_log_callback = nullptr;
+static void * kcpp_original_log_user_data = nullptr;
+
+static void kcpp_log_callback(ggml_log_level level, const char * text, void *) {
+    // The scheduler reports every reallocation at INFO level. Keep this
+    // diagnostic available in verbose mode without flooding normal output.
+    if (level == GGML_LOG_LEVEL_INFO && text &&
+        strncmp(text, "sched_graph_realloc: graph reallocation:",
+                sizeof("sched_graph_realloc: graph reallocation:") - 1) == 0 &&
+        (debugmode != 1 || is_quiet)) {
+        return;
+    }
+    kcpp_original_log_callback(level, text, kcpp_original_log_user_data);
 }
 
 static inline void kcpp_flush_log_output()
@@ -557,6 +600,7 @@ static size_t estimate_draft_autofit_tax_mb(
     llama_context_params draft_ctx_params = llama_context_default_params();
 
     draft_model_params.load_mode = base_model_params.load_mode;
+    draft_model_params.lazy_mode = base_model_params.lazy_mode;
     draft_model_params.n_gpu_layers = has_draft_model ? draft_gpulayers : 0;
     draft_model_params.devices = base_model_params.devices;
     draft_model_params.main_gpu = base_model_params.main_gpu;
@@ -565,6 +609,7 @@ static size_t estimate_draft_autofit_tax_mb(
 
     draft_ctx_params.n_ctx = base_ctx_params.n_ctx;
     draft_ctx_params.offload_kqv = base_ctx_params.offload_kqv;
+    draft_ctx_params.op_offload = base_ctx_params.op_offload;
     draft_ctx_params.kv_unified = base_ctx_params.kv_unified;
     draft_ctx_params.n_batch = base_ctx_params.n_batch;
     draft_ctx_params.n_ubatch = base_ctx_params.n_ubatch;
@@ -580,7 +625,9 @@ static size_t estimate_draft_autofit_tax_mb(
         draft_model_params.tensor_split = draft_gpusplit;
     }
 
-    const char * estimate_model_path = has_draft_model ? spec_model_filename.c_str() : main_model_filename.c_str();
+    const std::vector<std::string> estimate_model_paths = {
+        has_draft_model ? spec_model_filename : main_model_filename
+    };
     bool measure_model_bytes = true;
     common_speculative_type draft_spec_type_estimate = !has_draft_model && use_mtp ? COMMON_SPECULATIVE_TYPE_DRAFT_MTP : COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
 
@@ -663,17 +710,19 @@ static size_t estimate_draft_autofit_tax_mb(
 
     std::vector<ggml_backend_dev_t> devs;
     uint32_t hp_ngl = 0;
+    uint32_t hp_ngl_skip = 0;
     uint32_t hp_n_ctx_train = 0;
     uint32_t hp_n_expert = 0;
     common_device_memory_data_vec dmd;
     try
     {
         dmd = common_get_device_memory_data(
-            estimate_model_path,
+            estimate_model_paths,
             &draft_model_params,
             &draft_ctx_params,
             devs,
             hp_ngl,
+            hp_ngl_skip,
             hp_n_ctx_train,
             hp_n_expert,
             GGML_LOG_LEVEL_ERROR);
@@ -947,6 +996,8 @@ static void mtp_decoding_setup(llama_model * main_model, llama_context * main_ct
     }
 
     llama_context_params mtp_ctx_params = base_ctx_params;
+    // Match upstream: only the target context owns an expert cache.
+    mtp_ctx_params.moe_cache_size = 0;
     mtp_ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
     mtp_ctx_params.ctx_other = main_ctx;
     mtp_ctx_params.n_rs_seq = 0;
@@ -972,11 +1023,13 @@ static void speculative_decoding_setup(std::string spec_model_filename, llama_co
     llama_context_params draft_ctx_params = llama_context_default_params();
 
     draft_model_params.load_mode = base_model_params.load_mode;
+    draft_model_params.lazy_mode = base_model_params.lazy_mode;
     draft_model_params.n_gpu_layers = draft_gpulayers; //layers offload the speculative model.
     draft_model_params.devices = base_model_params.devices;
     draft_model_params.load_mtp = true;
     draft_ctx_params.n_ctx = base_ctx_params.n_ctx;
     draft_ctx_params.offload_kqv = base_ctx_params.offload_kqv;
+    draft_ctx_params.op_offload = base_ctx_params.op_offload;
     draft_model_params.main_gpu = base_model_params.main_gpu;
     draft_model_params.split_mode = llama_split_mode::LLAMA_SPLIT_MODE_LAYER;
     draft_ctx_params.kv_unified = base_ctx_params.kv_unified;
@@ -1135,17 +1188,18 @@ static speculative_draft_result speculative_decoding_eval_chunk(llama_context * 
     dp.result = &drafted_ids;
 
     common_speculative_draft(draft_spec);
+
+    llama_tokens real_embd;
+    real_embd.reserve(drafted_ids.size() + 1);
+    real_embd.push_back(embd[0]);
     if(drafted_ids.empty())
     {
-        kcpp_flush_log_output();
-        printf("\nERROR: Draft model produced no draft tokens!\n");
-        fflush(stdout);
+        // Decode the anchor and update the draft state when the draft declines this round.
+        kcpp_embd_batch batch = kcpp_embd_batch(real_embd, n_past, use_mrope, draft_is_mtp);
+        results.draft_success = kcpp_decode_main_and_spec(main_ctx, batch.batch) == 0;
         return results;
     }
 
-    std::vector<llama_token> real_embd;
-    real_embd.reserve(drafted_ids.size() + 1);
-    real_embd.push_back(embd[0]);
     for(size_t i = 0; i < drafted_ids.size(); ++i)
     {
         real_embd.push_back(drafted_ids[i]);
@@ -2258,7 +2312,7 @@ void sample_grammar(FileFormat file_format, int32_t n_vocab, llama_token_data_ar
         }
     }
 
-    for (auto reject: kcpp_llama_grammar_reject_candidates(grammar->rules, grammar->stacks, candidates_grammar)) {
+    for (auto reject: kcpp_llama_grammar_reject_candidates(*grammar->rules, grammar->stacks, candidates_grammar)) {
         rejects[reject.index] = true;
     }
 
@@ -2338,6 +2392,12 @@ static ReasoningBudgetTokenSequences get_reasoning_budget_token_sequences()
             end = "[/THINK]";
             budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n[/THINK]";
             break;
+        case llm_arch::LLM_ARCH_INKLING2:
+        case llm_arch::LLM_ARCH_INKLING2_LOOP:
+            start = "<|content_thinking|>";
+            end = "<|end_message|>";
+            budget_exceeded = "\n(Reasoning budget exceeded)\nTime to respond now.\n<|end_message|><|message_model|><|content_text|>";
+            break;
         case llm_arch::LLM_ARCH_MUSE_GLIMMER:
             start = " to=self<|message|>";
             end = "<|eom|>";
@@ -2413,6 +2473,22 @@ static int apply_reasoning_budget(int id, const std::vector<int> & start_think, 
     return id;
 }
 
+static void grammar_accept_token(FileFormat file_format, int32_t n_vocab, struct llama_grammar * grammar, llama_token token)
+{
+    const std::vector<llama_token> eog_tokens = GetEogIDs(file_format,n_vocab);
+    bool found_eog = std::find(eog_tokens.begin(), eog_tokens.end(), token) != eog_tokens.end();
+    if (found_eog) {
+        for (const auto & stack : grammar->stacks) {
+            if (stack.empty()) {
+                return;
+            }
+        }
+        GGML_ASSERT(false);
+    }
+    const std::string piece = FileFormatTokenizeID(token,file_format);
+    llama_grammar_accept_token(*grammar, token, piece);
+}
+
 int SampleLogits(const float * logits, int n_ctx, int n_vocab, int rep_pen_range, float rep_pen, float rep_pen_slope, float presence_penalty, float top_k, float top_a, float top_p, float min_p, float typical_p, float tfs, float nsigma, float temp, std::mt19937 & rng,
 int mirostat, float mirostat_tau, float mirostat_eta, float dry_multiplier, float dry_base, int dry_allowed_length, int dry_penalty_last_n, float xtc_threshold, float xtc_probability,
 const std::vector<samplers> & sampler_order, llama_grammar * grammar, float dynatemp_range, float dynatemp_exponent, float smoothing_factor, float smoothing_curve, float adaptive_target, float adaptive_decay,
@@ -2446,6 +2522,19 @@ const std::vector<int> & think_start_seq, const std::vector<int> & think_end_seq
         candidates[newid].logit += 99999;
         sample_top_k(&candidates_p, 1);
         id = sample_token(&candidates_p, rng);
+        // The injected budget message is outside the grammar. Only replay its
+        // final end-of-thinking marker, which may be required before EOS.
+        const bool forced_end_think = think_end_phrase_toks.empty() &&
+                                      think_end_seq.size() == 1 &&
+                                      id == think_end_seq[0];
+        if (grammar != nullptr && forced_end_think) {
+            llama_token_data forced_token = {id, 0.0f, 0.0f};
+            llama_token_data_array forced_candidates = {&forced_token, 1, false};
+            sample_grammar(file_format, n_vocab, &forced_candidates, grammar);
+            if (forced_candidates.size != 0) {
+                grammar_accept_token(file_format, n_vocab, grammar, id);
+            }
+        }
         return id;
     }
 
@@ -2539,23 +2628,12 @@ const std::vector<int> & think_start_seq, const std::vector<int> & think_end_seq
         id = sample_adaptive_p(adaptive_target, adaptive_p_weighted_sum, adaptive_p_total_weight, &candidates_p, adaptive_decay, rng);
     }
 
-    return id;
-}
-
-static void grammar_accept_token(FileFormat file_format, int32_t n_vocab, struct llama_grammar * grammar, llama_token token)
-{
-    const std::vector<llama_token> eog_tokens = GetEogIDs(file_format,n_vocab);
-    bool found_eog = std::find(eog_tokens.begin(), eog_tokens.end(), token) != eog_tokens.end();
-    if (found_eog) {
-        for (const auto & stack : grammar->stacks) {
-            if (stack.empty()) {
-                return;
-            }
-        }
-        GGML_ASSERT(false);
+    // Normally sampled tokens have already passed grammar filtering.
+    if (grammar != nullptr) {
+        grammar_accept_token(file_format, n_vocab, grammar, id);
     }
-    const std::string piece = FileFormatTokenizeID(token,file_format);
-    llama_grammar_accept_token(*grammar, token, piece);
+
+    return id;
 }
 
 static void load_grammar(const std::string & gammarstr)
@@ -2584,12 +2662,81 @@ static void load_grammar(const std::string & gammarstr)
     }
 }
 
+static bool kcpp_speculative_media_enabled()
+{
+    return draft_spec && draft_ctx &&
+        (draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK ||
+         draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH ||
+         draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_MTP);
+}
+
+static int32_t kcpp_process_media_speculative(const mtmd_helper_embd_batch * media, void * user_data)
+{
+    auto * ctx = static_cast<llama_context *>(user_data);
+    common_batch batch(ctx);
+    for(int32_t i = 0; i < media->n_tokens; ++i)
+    {
+        llama_pos pos[4] = { 0, 0, 0, 0 };
+        for(int32_t j = 0; j < media->n_pos; ++j)
+        {
+            pos[j] = media->pos[j * media->n_tokens + i];
+        }
+        batch.add_embd({ media->embd + (size_t) i * media->n_embd, 1, (size_t) media->n_embd },
+                       pos, media->seq_id, false);
+    }
+    // Consume target features before the next target decode overwrites them.
+    return common_speculative_process(draft_spec, batch) ? 0 : 1;
+}
+
 static bool kcpp_eval_media(llama_context * ctx_llama, const media_chunk & mediachunk, int n_batch, int * n_past) {
     if (mtmd_ctx && mediachunk.mtmd_chunk) {
         llama_pos new_n_past = *n_past;
-        int32_t   result     = mtmd_helper_eval_chunk_single(mtmd_ctx, ctx_llama,
-                                                             static_cast<const mtmd_input_chunk *>(mediachunk.mtmd_chunk),
-                                                             *n_past, 0, n_batch, false, &new_n_past);
+        const auto * chunk = static_cast<const mtmd_input_chunk *>(mediachunk.mtmd_chunk);
+        int32_t result;
+        if(kcpp_speculative_media_enabled() && mtmd_input_chunk_get_type(chunk) == MTMD_INPUT_CHUNK_TYPE_TEXT)
+        {
+            // MTMD also emits text chunks containing image boundary tokens.
+            // Synchronize each batch before its target features are overwritten.
+            size_t n_tokens = 0;
+            const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
+            result = 0;
+            const size_t batch_cap = (size_t) std::max(1, n_batch);
+            for(size_t offset = 0; offset < n_tokens; offset += batch_cap)
+            {
+                const size_t count = std::min(batch_cap, n_tokens - offset);
+                common_batch batch(ctx_llama);
+                for(size_t i = 0; i < count; ++i)
+                {
+                    batch.add(tokens[offset + i], new_n_past + (llama_pos) i, 0, false);
+                }
+                result = llama_process(ctx_llama, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                if(result != 0)
+                {
+                    break;
+                }
+                if(!common_speculative_process(draft_spec, batch))
+                {
+                    result = 1;
+                    break;
+                }
+                new_n_past += (llama_pos) count;
+            }
+        }
+        else if(kcpp_speculative_media_enabled())
+        {
+            result = mtmd_encode_chunk(mtmd_ctx, chunk);
+            if(result == 0)
+            {
+                result = mtmd_helper_decode_image_chunk(mtmd_ctx, ctx_llama, chunk,
+                    mtmd_get_output_embd(mtmd_ctx), *n_past, 0, n_batch, &new_n_past,
+                    kcpp_process_media_speculative, ctx_llama);
+            }
+        }
+        else
+        {
+            result = mtmd_helper_eval_chunk_single(mtmd_ctx, ctx_llama, chunk,
+                *n_past, 0, n_batch, false, &new_n_past);
+        }
         if (result != 0) {
             fprintf(stderr, "\n%s : failed to eval mtmd media chunk, status %d\n", __func__, result);
             return false;
@@ -3022,7 +3169,7 @@ static float CalcGradientAIRopeFreqBase(float original_rope_base, int n_ctx_trai
     }
 }
 
-bool host_rpc_server(std::string endpoint, std::string devices_str)
+bool host_rpc_server(std::string endpoint, std::string devices_str, std::string cache_dir)
 {
     llama_backend_init();
     int num_backends = ggml_backend_reg_count();
@@ -3088,7 +3235,8 @@ bool host_rpc_server(std::string endpoint, std::string devices_str)
 
     printf("\nNote: It's not advised to expose RPC server to the open internet.\n=====\nStarting RPC server on %s, clients may now connect\n=====\n",endpoint.c_str());
 
-    start_server_fn(endpoint.c_str(), nullptr, 4, devices.size(), devices.data());
+    //cache lets the client skip re-sending large weight tensors the server already has on disk
+    start_server_fn(endpoint.c_str(), (cache_dir!=""?cache_dir.c_str():nullptr), 4, devices.size(), devices.data());
     return true;
 }
 
@@ -3167,6 +3315,10 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     kcpp_data->n_batch = GetBatchSize(inputs.batchsize, in_file_format);
     kcpp_data->n_ubatch = inputs.ubatchsize > 0 ? std::min(inputs.ubatchsize, kcpp_data->n_batch) : kcpp_data->n_batch;
     continuous_batching_slots = (isGguf && inputs.continuous_batching_slots > 1) ? inputs.continuous_batching_slots : 0;
+    batch_kv_token_budget = 0;
+    batch_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+    batch_swa_size = 0;
+    batch_prefix_cache.reset();
     if(continuous_batching_slots > 0)
     {
         printf("Continuous batching: prepared %d GGUF sequence slots.\n", continuous_batching_slots);
@@ -3184,6 +3336,15 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
     kcpp_data->swa_full = inputs.prevent_swa;
 
     debugmode = inputs.debugmode;
+    // Preserve an existing logger and avoid wrapping ourselves on reload.
+    ggml_log_callback current_log_callback;
+    void * current_log_user_data;
+    llama_log_get(&current_log_callback, &current_log_user_data);
+    if (current_log_callback != kcpp_log_callback) {
+        kcpp_original_log_callback = current_log_callback;
+        kcpp_original_log_user_data = current_log_user_data;
+        llama_log_set(kcpp_log_callback, nullptr);
+    }
     if(draft_spec)
     {
         common_speculative_free(draft_spec);
@@ -3406,10 +3567,44 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
 
         llama_model_params model_params = llama_model_default_params();
         llama_context_params llama_ctx_params = llama_context_default_params();
-        llama_ctx_params.n_ctx = clamped_max_context_length;
+        model_params.lazy_mode = static_cast<llama_lazy_mode>(inputs.lazy_mode);
+        llama_ctx_params.moe_cache_size = static_cast<size_t>(inputs.moe_cache_mib) * 1024 * 1024;
+        const bool configure_batch_cache = continuous_batching_slots > 1 &&
+            !inputs.use_mtp && draftmodel_filename.empty() && !load_guidance &&
+            !kcpp_data->use_smartcontext && !kcpp_data->use_contextshift;
+        uint64_t kv_token_budget = std::max(1, clamped_max_context_length);
+        if(configure_batch_cache && inputs.parallel_total_context > 0)
+        {
+            if(inputs.parallel_total_context < clamped_max_context_length)
+            {
+                printf("Warning: Parallel total context cannot be smaller than the per-request context; using %d tokens.\n",
+                    clamped_max_context_length);
+            }
+            else
+            {
+                kv_token_budget = (uint64_t)inputs.parallel_total_context;
+            }
+        }
+        const uint64_t max_kv_token_budget = (uint64_t)std::numeric_limits<uint32_t>::max() -
+            extra_context_handle_fragmentation - 255; // leave room for llama.cpp's 256-token alignment
+        if(kv_token_budget > max_kv_token_budget)
+        {
+            printf("Warning: Requested continuous batching KV pool is too large; clamping to %llu tokens.\n",
+                (unsigned long long)max_kv_token_budget);
+            kv_token_budget = max_kv_token_budget;
+        }
+        batch_kv_token_budget = (int64_t)kv_token_budget;
+        llama_ctx_params.n_ctx = (uint32_t)kv_token_budget;
         llama_ctx_params.n_ctx += extra_context_handle_fragmentation;
+        if(configure_batch_cache)
+        {
+            printf("Continuous batching: shared KV token budget is %lld (%.2fx per-request context).\n",
+                (long long)batch_kv_token_budget,
+                (double)batch_kv_token_budget / std::max(1, clamped_max_context_length));
+        }
 
         llama_ctx_params.offload_kqv = !inputs.low_vram;
+        llama_ctx_params.op_offload = !inputs.no_op_offload;
         llama_ctx_params.kv_unified = true;
         if((inputs.use_mtp || draftmodel_filename != "") && inputs.draft_amount > 0)
         {
@@ -3685,7 +3880,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
                 common_log_set_verbosity_thold(GGML_LOG_LEVEL_NONE);
             }
             fit_params_target[0] = taxmb*1024*1024;
-            bool success = (common_fit_params(kcpp_data->model_filename.c_str(), &model_params, &llama_ctx_params,
+            bool success = (common_fit_params({kcpp_data->model_filename}, &model_params, &llama_ctx_params,
             tensor_split_temp.data(), fit_tensor_overrides.data(), fit_params_target.data(), kcpp_data->n_ctx, nullptr,
             dospam?GGML_LOG_LEVEL_DEBUG:GGML_LOG_LEVEL_NONE, mmproj_reserves)==COMMON_PARAMS_FIT_STATUS_SUCCESS);
             if(!dospam)
@@ -3741,12 +3936,12 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         rnn_lifeboat_slot_idx = -1;
         rnn_lifeboat_hard_reserved = false;
 
-        //if RNN model AND shifting and fastforward is on, enable smartcache
-        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && kcpp_data->use_contextshift)
+        // Honor the requested shifting flag for automatic checkpoints even when SWA disables runtime shifting.
+        if((llama_model_is_recurrent(llamamodel) || llama_model_is_hybrid(llamamodel)) && kcpp_data->use_fastforward && inputs.use_contextshift)
         {
             if(savestate_limit>0)
             {
-                printf("RNN or Hybrid model with FF and shifting flags enabled - SmartCache will be enabled with extra slots. Disable CtxShift if you do not want this.\n",savestate_limit);
+                printf("RNN or Hybrid model with Fast Forwarding and Context Shifting requested. SmartCache will be enabled with extra slots. Disable CtxShift to opt out of automatic SmartCache.\n");
                 kcpp_data->smartcache = true;
                 savestate_limit += 1;
                 rnn_reusable_slot_idx = savestate_limit - 1;
@@ -3819,7 +4014,12 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         llama_ctx_v4 = llama_init_from_model(llamamodel, llama_ctx_params);
         if(load_guidance)
         {
-            guidance_ctx = llama_init_from_model(llamamodel, llama_ctx_params);
+            // The configured cache is a target-context VRAM budget. Reusing the
+            // same params here would allocate it a second time and autofit only
+            // accounts for the target context.
+            llama_context_params guidance_ctx_params = llama_ctx_params;
+            guidance_ctx_params.moe_cache_size = 0;
+            guidance_ctx = llama_init_from_model(llamamodel, guidance_ctx_params);
         }
 
         if (llama_ctx_v4 == NULL)
@@ -3945,6 +4145,18 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         {
             printf("\nModel Warmup Failed! (code:%d)\n",er);
         }
+        if(configure_batch_cache)
+        {
+            batch_seq_rm_type = common_context_can_seq_rm(llama_ctx_v4);
+            batch_swa_size = kcpp_data->swa_full ? 0 : std::max(0, llama_model_n_swa(llamamodel));
+            if(debugmode==1 && !is_quiet)
+            {
+                printf("\n[Continuous batching cache: seq_rm=%d, SWA=%d, prompt checkpoints=%s]\n",
+                    (int) batch_seq_rm_type, batch_swa_size,
+                    (batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                     batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || batch_swa_size > 0) ? "enabled" : "not needed");
+            }
+        }
         return ModelLoadResult::SUCCESS;
     }
     else if (file_format == FileFormat::RWKV_1 || file_format==FileFormat::RWKV_2)
@@ -3954,10 +4166,20 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
         if (file_format == FileFormat::RWKV_1)
         {
             rwkv_ctx_v2 = rwkv_v2_init_from_file(kcpp_data->model_filename.c_str(), kcpp_data->n_threads);
+            if (rwkv_ctx_v2 == NULL)
+            {
+                fprintf(stderr, "\nFailed to initialize legacy RWKV model.\n");
+                return ModelLoadResult::FAIL;
+            }
         }
         else //rwkv_2
         {
             rwkv_ctx_v3 = rwkv_init_from_file(kcpp_data->model_filename.c_str(), kcpp_data->n_threads);
+            if (rwkv_ctx_v3 == NULL)
+            {
+                fprintf(stderr, "\nFailed to initialize RWKV model.\n");
+                return ModelLoadResult::FAIL;
+            }
 
             if(inputs.gpulayers>0)
             {
@@ -4002,52 +4224,80 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
 
             //setup buffers for rwkv state
             auto padding = 512u;
-            auto statebufsiz = rwkv_v2_get_state_buffer_element_count(rwkv_ctx_v2) * sizeof(float) + padding;
-            auto logitbufsiz = rwkv_v2_get_logits_buffer_element_count(rwkv_ctx_v2) * sizeof(float) + padding;
+            const size_t state_count = rwkv_v2_get_state_buffer_element_count(rwkv_ctx_v2);
+            const size_t logit_count = rwkv_v2_get_logits_buffer_element_count(rwkv_ctx_v2);
+            if (state_count > (SIZE_MAX - padding) / sizeof(float) ||
+                logit_count > (SIZE_MAX - padding) / sizeof(float) ||
+                (size_t) vocabsiz > logit_count)
+            {
+                fprintf(stderr, "\nInvalid RWKV state, logits, or vocabulary size.\n");
+                return ModelLoadResult::FAIL;
+            }
+            auto statebufsiz = state_count * sizeof(float) + padding;
+            auto logitbufsiz = logit_count * sizeof(float) + padding;
 
             printf("\nRWKV old Init: State Buffer:%lu, Logit Buffer:%lu\n", statebufsiz, logitbufsiz);
             rwkv_ctx_v2->state_out = (float *)malloc(statebufsiz);
             rwkv_ctx_v2->logits_out = (float *)malloc(logitbufsiz);
             rwkv_ctx_v2->state_in = nullptr;
+            if (rwkv_ctx_v2->state_out == NULL || rwkv_ctx_v2->logits_out == NULL)
+            {
+                fprintf(stderr, "\nFailed to allocate legacy RWKV state or logits buffers.\n");
+                free(rwkv_ctx_v2->state_out);
+                free(rwkv_ctx_v2->logits_out);
+                rwkv_ctx_v2->state_out = NULL;
+                rwkv_ctx_v2->logits_out = NULL;
+                return ModelLoadResult::FAIL;
+            }
 
             bool testeval = rwkv_v2_eval(rwkv_ctx_v2, 0, rwkv_ctx_v2->state_in, rwkv_ctx_v2->state_out, rwkv_ctx_v2->logits_out);
             if (!testeval)
             {
                 printf("\nError: RWKV old Init Eval Failed!\n");
+                return ModelLoadResult::FAIL;
             }
 
             memcpy(logits.data(), rwkv_ctx_v2->logits_out, sizeof(float) * vocabsiz);
-
-            if (rwkv_ctx_v2 == NULL)
-            {
-                return ModelLoadResult::FAIL;
-            }
             return ModelLoadResult::SUCCESS;
         }
         else
         {
             //setup buffers for rwkv state
             auto padding = 512u;
-            auto statebufsiz = rwkv_get_state_buffer_element_count(rwkv_ctx_v3) * sizeof(float) + padding;
-            auto logitbufsiz = rwkv_get_logits_buffer_element_count(rwkv_ctx_v3) * sizeof(float) + padding;
+            const size_t state_count = rwkv_get_state_buffer_element_count(rwkv_ctx_v3);
+            const size_t logit_count = rwkv_get_logits_buffer_element_count(rwkv_ctx_v3);
+            if (state_count > (SIZE_MAX - padding) / sizeof(float) ||
+                logit_count > (SIZE_MAX - padding) / sizeof(float) ||
+                (size_t) vocabsiz > logit_count)
+            {
+                fprintf(stderr, "\nInvalid RWKV state, logits, or vocabulary size.\n");
+                return ModelLoadResult::FAIL;
+            }
+            auto statebufsiz = state_count * sizeof(float) + padding;
+            auto logitbufsiz = logit_count * sizeof(float) + padding;
 
             printf("\nRWKV Init: State Buffer:%lu, Logit Buffer:%lu\n", statebufsiz, logitbufsiz);
             rwkv_ctx_v3->state_out = (float *)malloc(statebufsiz);
             rwkv_ctx_v3->logits_out = (float *)malloc(logitbufsiz);
             rwkv_ctx_v3->state_in = nullptr;
+            if (rwkv_ctx_v3->state_out == NULL || rwkv_ctx_v3->logits_out == NULL)
+            {
+                fprintf(stderr, "\nFailed to allocate RWKV state or logits buffers.\n");
+                free(rwkv_ctx_v3->state_out);
+                free(rwkv_ctx_v3->logits_out);
+                rwkv_ctx_v3->state_out = NULL;
+                rwkv_ctx_v3->logits_out = NULL;
+                return ModelLoadResult::FAIL;
+            }
 
             bool testeval = rwkv_eval(rwkv_ctx_v3, kcpp_data->n_threads, 0, rwkv_ctx_v3->state_in, rwkv_ctx_v3->state_out, rwkv_ctx_v3->logits_out);
             if (!testeval)
             {
                 printf("\nError: RWKV Init Eval Failed!\n");
+                return ModelLoadResult::FAIL;
             }
 
             memcpy(logits.data(), rwkv_ctx_v3->logits_out, sizeof(float) * vocabsiz);
-
-            if (rwkv_ctx_v3 == NULL)
-            {
-                return ModelLoadResult::FAIL;
-            }
             return ModelLoadResult::SUCCESS;
         }
     }
@@ -4440,6 +4690,7 @@ enum class BatchState
 {
     WAITING,
     PREPARING,
+    READY,
     PREFILL,
     GENERATING,
     FINISHED,
@@ -4524,9 +4775,17 @@ struct BatchGenerateRequest
     int i_batch = -1;
     bool i_batch_is_prefill = false;
     llama_sampler * sampler = nullptr;
+    std::vector<llama_token> generated_token_ids;
     std::vector<std::string> generated_pieces;
+    bool cache_candidate = false;
+    int cached_n_past = 0;
+    std::vector<llama_token> cached_tokens;
+    common_prompt_checkpoint cached_checkpoint{};
+    common_prompt_checkpoint prompt_checkpoint{};
+    int checkpoint_target = -1;
     std::string output;
     int prompt_token_count = 0;
+    int reused_prompt_token_count = 0;
     int completion_token_count = 0;
     std::chrono::steady_clock::time_point start_time;
     std::chrono::steady_clock::time_point process_start_time;
@@ -4535,6 +4794,7 @@ struct BatchGenerateRequest
     float process_time = 0.0f;
     stop_reason finish_reason = stop_reason::INVALID;
     bool abort_requested = false;
+    bool admission_wait_logged = false;
     generation_outputs result;
 
     ~BatchGenerateRequest()
@@ -4574,7 +4834,8 @@ static BatchGenerateRequest * batch_find_request_locked(int request_id)
 
 static bool batch_is_live_state(BatchState state)
 {
-    return state == BatchState::WAITING || state == BatchState::PREPARING || state == BatchState::PREFILL || state == BatchState::GENERATING;
+    return state == BatchState::WAITING || state == BatchState::PREPARING || state == BatchState::READY ||
+        state == BatchState::PREFILL || state == BatchState::GENERATING;
 }
 
 static bool batch_has_live_locked()
@@ -4589,6 +4850,28 @@ static bool batch_has_live_locked()
     return false;
 }
 
+static bool batch_has_other_unadmitted_locked(const BatchGenerateRequest & current)
+{
+    for(const auto & req : batch_requests)
+    {
+        if(req && req.get() != &current &&
+           (req->state == BatchState::WAITING || req->state == BatchState::PREPARING || req->state == BatchState::READY))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void batch_clear_prefix_cache_locked()
+{
+    if(batch_prefix_cache.slot >= 0 && llama_ctx_v4)
+    {
+        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), batch_prefix_cache.slot, -1, -1);
+    }
+    batch_prefix_cache.reset();
+}
+
 static void batch_invalidate_legacy_context_locked()
 {
     if(!batch_touched_since_legacy)
@@ -4601,6 +4884,7 @@ static void batch_invalidate_legacy_context_locked()
     last_n_tokens.clear();
     smartcontext.clear();
     loaded_latest_logits.clear();
+    batch_clear_prefix_cache_locked();
     if(llama_ctx_v4)
     {
         llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), 0, -1, -1);
@@ -4647,7 +4931,7 @@ static bool batch_inputs_eligible(const generation_inputs & inputs)
     {
         return false;
     }
-    if(kcpp_data->use_smartcontext || kcpp_data->use_contextshift || kcpp_data->smartcache)
+    if(kcpp_data->use_smartcontext || kcpp_data->use_contextshift)
     {
         return false;
     }
@@ -5423,6 +5707,9 @@ static llama_sampler * batch_build_sampler(const BatchGenerateRequest & req)
     return chain;
 }
 
+static int64_t batch_request_reserved_cells(const BatchGenerateRequest & req);
+static int64_t batch_reserved_cells_locked();
+
 static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason reason)
 {
     auto finish_time = std::chrono::steady_clock::now();
@@ -5430,11 +5717,12 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
     float init_time = req.init_time;
     float process_time = req.process_time;
     float gen_time = req.generation_start_time.time_since_epoch().count() == 0 ? 0.0f : std::chrono::duration<float>(finish_time - req.generation_start_time).count();
-    if(process_time == 0.0f && req.prompt_token_count > 0 && total_time > 0.0f)
+    const int processed_token_count = std::max(0, req.prompt_token_count - req.reused_prompt_token_count);
+    if(process_time == 0.0f && processed_token_count > 0 && total_time > 0.0f)
     {
         process_time = std::max(0.0f, total_time - init_time);
     }
-    float processed_tps = process_time > 0.0f ? (float) req.prompt_token_count / process_time : 0.0f;
+    float processed_tps = process_time > 0.0f ? (float) processed_token_count / process_time : 0.0f;
     float generated_tps = gen_time > 0.0f ? (float) req.completion_token_count / gen_time : 0.0f;
     req.finish_reason = reason;
     req.result.status = (reason == stop_reason::ERROR_ENCOUNTERED) ? 0 : 1;
@@ -5445,13 +5733,128 @@ static void batch_finish_request_locked(BatchGenerateRequest & req, stop_reason 
     req.state = reason == stop_reason::ERROR_ENCOUNTERED ? BatchState::FAILED : (reason == stop_reason::INVALID ? BatchState::ABORTED : BatchState::FINISHED);
     if(req.slot >= 0 && llama_ctx_v4)
     {
-        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, -1, -1);
+        const bool cacheable = req.state == BatchState::FINISHED && req.media.objects.empty() && req.n_past > 0 &&
+            batch_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO;
+        const bool retain = cacheable && !batch_has_other_unadmitted_locked(req) &&
+            batch_reserved_cells_locked() + req.n_past <= batch_kv_token_budget;
+        std::vector<llama_token> context_tokens;
+        if(retain)
+        {
+            context_tokens = req.prompt_tokens;
+            context_tokens.insert(context_tokens.end(), req.generated_token_ids.begin(), req.generated_token_ids.end());
+        }
+        if(retain && context_tokens.size() >= (size_t) req.n_past)
+        {
+            context_tokens.resize(req.n_past);
+            batch_clear_prefix_cache_locked();
+            batch_prefix_cache.slot = req.slot;
+            batch_prefix_cache.n_past = req.n_past;
+            batch_prefix_cache.tokens = std::move(context_tokens);
+            if(!req.prompt_checkpoint.empty() && req.prompt_checkpoint.n_tokens > 0 &&
+               req.prompt_checkpoint.n_tokens <= req.n_past)
+            {
+                batch_prefix_cache.checkpoint = std::move(req.prompt_checkpoint);
+            }
+            if(debugmode==1 && !is_quiet)
+            {
+                if(batch_prefix_cache.checkpoint.empty())
+                {
+                    printf("\n[Batch cache retained %d tokens in slot %d]\n", req.n_past, req.slot);
+                }
+                else
+                {
+                    printf("\n[Batch cache retained %d tokens in slot %d with checkpoint at %lld]\n",
+                        req.n_past, req.slot, (long long) batch_prefix_cache.checkpoint.n_tokens);
+                }
+            }
+        }
+        else
+        {
+            llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, -1, -1);
+            if(cacheable && debugmode==1 && !is_quiet)
+            {
+                printf("\n[Batch cache evicted for request %d: KV budget needed by another request]\n", req.id);
+            }
+        }
     }
     req.slot = -1;
-    printf("\n[%s] BatchRequest:%d, Init:%.2fs, Processed:%d in %.2fs (%.2fT/s), Generated:%d/%d in %.2fs (%.2fT/s), Total:%.2fs, Stop:%d",
-        get_timestamp_str().c_str(), req.id, init_time, req.prompt_token_count, process_time, processed_tps, req.completion_token_count, req.max_length, gen_time, generated_tps, total_time, (int) reason);
+    printf("\n[%s] BatchRequest:%d, Init:%.2fs, Prompt:%d, Cached:%d, Processed:%d in %.2fs (%.2fT/s), Generated:%d/%d in %.2fs (%.2fT/s), Total:%.2fs, Stop:%d",
+        get_timestamp_str().c_str(), req.id, init_time, req.prompt_token_count, req.reused_prompt_token_count, processed_token_count, process_time, processed_tps, req.completion_token_count, req.max_length, gen_time, generated_tps, total_time, (int) reason);
     fflush(stdout);
     batch_cv.notify_all();
+}
+
+static int64_t batch_request_reserved_cells(const BatchGenerateRequest & req)
+{
+    const int64_t prompt_cells = (int64_t)req.prompt_tokens.size();
+    if(req.max_length > 0)
+    {
+        // Reserve one cell per requested token. The final sampled token is normally
+        // not evaluated, so this is deliberately conservative by one cell.
+        return prompt_cells + req.max_length;
+    }
+    const int64_t request_limit = req.max_context_length > 0 ?
+        std::min(req.max_context_length, kcpp_data->n_ctx) : kcpp_data->n_ctx;
+    return std::max(prompt_cells, request_limit);
+}
+
+static int64_t batch_reserved_cells_locked()
+{
+    int64_t reserved = 0;
+    for(const auto & req : batch_requests)
+    {
+        if(req && (req->state == BatchState::PREFILL || req->state == BatchState::GENERATING))
+        {
+            reserved += batch_request_reserved_cells(*req);
+        }
+    }
+    return reserved;
+}
+
+static bool batch_admit_ready_locked()
+{
+    bool admitted = false;
+    int64_t reserved = batch_reserved_cells_locked();
+    const int64_t capacity = std::max<int64_t>(1, batch_kv_token_budget);
+    for(auto & req_ptr : batch_requests)
+    {
+        if(!req_ptr || req_ptr->state != BatchState::READY)
+        {
+            continue;
+        }
+        BatchGenerateRequest & req = *req_ptr;
+        const int64_t needed = batch_request_reserved_cells(req);
+        if(needed > capacity)
+        {
+            fprintf(stderr, "\nBatch request %d requires %lld KV cells, exceeding the %lld-token batch pool.\n",
+                req.id, (long long)needed, (long long)capacity);
+            batch_finish_request_locked(req, stop_reason::ERROR_ENCOUNTERED);
+            continue;
+        }
+        if(reserved + needed > capacity)
+        {
+            if(!req.admission_wait_logged && debugmode==1 && !is_quiet)
+            {
+                printf("\n[Batch request %d waiting for KV budget: %lld + %lld > %lld]\n",
+                    req.id, (long long)reserved, (long long)needed, (long long)capacity);
+                req.admission_wait_logged = true;
+            }
+            // Preserve FIFO admission so a stream of small requests cannot starve this request.
+            break;
+        }
+        reserved += needed;
+        req.state = BatchState::PREFILL;
+        req.admission_wait_logged = false;
+        req.process_start_time = std::chrono::steady_clock::now();
+        req.init_time = std::chrono::duration<float>(req.process_start_time - req.start_time).count();
+        if(debugmode==1 && !is_quiet)
+        {
+            printf("\n[Batch request %d admitted: reserved %lld/%lld KV cells]\n",
+                req.id, (long long)reserved, (long long)capacity);
+        }
+        admitted = true;
+    }
+    return admitted;
 }
 
 static bool batch_output_hit_stop(const BatchGenerateRequest & req)
@@ -5489,6 +5892,7 @@ static int batch_add_token(common_batch & batch, llama_token token, llama_pos po
 
 static bool batch_prepare_request(BatchGenerateRequest & req);
 static bool batch_process_media(BatchGenerateRequest & req, bool & final_logits);
+static bool batch_capture_prompt_checkpoint(BatchGenerateRequest & req, int n_tokens);
 
 static void batch_sample_request_locked(BatchGenerateRequest & req, int logits_index, bool completed_prefill, std::chrono::steady_clock::time_point decode_finish_time)
 {
@@ -5499,6 +5903,7 @@ static void batch_sample_request_locked(BatchGenerateRequest & req, int logits_i
     }
     llama_token sampled = llama_sampler_sample(req.sampler, llama_ctx_v4, logits_index);
     req.completion_token_count++;
+    req.generated_token_ids.push_back(sampled);
     const std::vector<llama_token> eog_tokens = GetEogIDs(file_format,n_vocab);
     bool is_eog = std::find(eog_tokens.begin(), eog_tokens.end(), sampled) != eog_tokens.end();
     if(is_eog && !req.bypass_eos_token)
@@ -5527,7 +5932,7 @@ static void batch_sample_request_locked(BatchGenerateRequest & req, int logits_i
 static bool batch_claim_waiting_locked()
 {
     bool claimed = false;
-    for(int slot = 1; slot <= continuous_batching_slots && !batch_waiting.empty(); ++slot)
+    auto claim_slot = [&](int slot, bool use_cache) -> bool
     {
         bool occupied = false;
         for(const auto & req : batch_requests)
@@ -5540,21 +5945,45 @@ static bool batch_claim_waiting_locked()
         }
         if(occupied)
         {
-            continue;
+            return false;
         }
-        int request_id = batch_waiting.front();
-        batch_waiting.pop_front();
-        BatchGenerateRequest * req = batch_find_request_locked(request_id);
-        if(!req || req->state != BatchState::WAITING)
+        while(!batch_waiting.empty())
         {
-            continue;
+            int request_id = batch_waiting.front();
+            batch_waiting.pop_front();
+            BatchGenerateRequest * req = batch_find_request_locked(request_id);
+            if(!req || req->state != BatchState::WAITING)
+            {
+                continue;
+            }
+            req->slot = slot;
+            req->state = BatchState::PREPARING;
+            batch_touched_since_legacy = true;
+            req->start_time = std::chrono::steady_clock::now();
+            if(use_cache && batch_prefix_cache.valid() && batch_prefix_cache.slot == slot)
+            {
+                req->cache_candidate = true;
+                req->cached_n_past = batch_prefix_cache.n_past;
+                req->cached_tokens = std::move(batch_prefix_cache.tokens);
+                req->cached_checkpoint = std::move(batch_prefix_cache.checkpoint);
+                batch_prefix_cache.reset();
+            }
+            else
+            {
+                llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), slot, -1, -1);
+            }
+            return true;
         }
-        req->slot = slot;
-        req->state = BatchState::PREPARING;
-        batch_touched_since_legacy = true;
-        req->start_time = std::chrono::steady_clock::now();
-        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), slot, -1, -1);
-        claimed = true;
+        return false;
+    };
+
+    if(batch_prefix_cache.valid() && !batch_waiting.empty())
+    {
+        claimed = claim_slot(batch_prefix_cache.slot, true) || claimed;
+    }
+    for(int slot = 1; slot <= continuous_batching_slots && !batch_waiting.empty(); ++slot)
+    {
+        claimed = claim_slot(slot, false) || claimed;
     }
     return claimed;
 }
@@ -5568,6 +5997,7 @@ static void batch_worker_loop()
         std::vector<int> decode_ids;
         std::vector<int> affected_ids;
         BatchGenerateRequest * prepare_req = nullptr;
+        BatchGenerateRequest * checkpoint_req = nullptr;
         BatchGenerateRequest * media_req = nullptr;
         {
             std::unique_lock<std::mutex> lock(batch_mutex);
@@ -5591,6 +6021,7 @@ static void batch_worker_loop()
                     batch_finish_request_locked(*req_ptr, stop_reason::INVALID);
                 }
             }
+            batch_admit_ready_locked();
             for(auto & req_ptr : batch_requests)
             {
                 if(req_ptr && req_ptr->state == BatchState::PREPARING && req_ptr->slot >= 0)
@@ -5600,6 +6031,18 @@ static void batch_worker_loop()
                 }
             }
             if(!prepare_req)
+            {
+                for(auto & req_ptr : batch_requests)
+                {
+                    if(req_ptr && req_ptr->state == BatchState::PREFILL && req_ptr->slot >= 0 &&
+                       req_ptr->checkpoint_target > 0 && req_ptr->prompt_pos == req_ptr->checkpoint_target)
+                    {
+                        checkpoint_req = req_ptr.get();
+                        break;
+                    }
+                }
+            }
+            if(!prepare_req && !checkpoint_req)
             {
                 for(auto & req_ptr : batch_requests)
                 {
@@ -5615,7 +6058,7 @@ static void batch_worker_loop()
                     }
                 }
             }
-            if(!prepare_req && !media_req)
+            if(!prepare_req && !checkpoint_req && !media_req)
             {
                 batch.clear();
                 for(auto & req_ptr : batch_requests)
@@ -5637,6 +6080,10 @@ static void batch_worker_loop()
                     {
                         while(req.prompt_pos < (int) req.prompt_tokens.size() && batch.size() < batch_cap)
                         {
+                            if(req.checkpoint_target > 0 && req.prompt_pos == req.checkpoint_target)
+                            {
+                                break;
+                            }
                             if(batch_media_index_from_token(req, req.prompt_tokens[req.prompt_pos]) >= 0)
                             {
                                 break;
@@ -5700,7 +6147,35 @@ static void batch_worker_loop()
             }
             else
             {
-                req->state = BatchState::PREFILL;
+                req->state = BatchState::READY;
+                batch_admit_ready_locked();
+            }
+            continue;
+        }
+
+        if(checkpoint_req)
+        {
+            const int request_id = checkpoint_req->id;
+            const int checkpoint_target = checkpoint_req->checkpoint_target;
+            const bool captured = batch_capture_prompt_checkpoint(*checkpoint_req, checkpoint_target);
+            std::lock_guard<std::mutex> lock(batch_mutex);
+            BatchGenerateRequest * req = batch_find_request_locked(request_id);
+            if(req && req->state == BatchState::PREFILL && req->checkpoint_target == checkpoint_target)
+            {
+                req->checkpoint_target = -1;
+                if(debugmode==1 && !is_quiet)
+                {
+                    if(captured)
+                    {
+                        printf("\n[Batch cache checkpoint captured for request %d at %d tokens]\n",
+                            req->id, checkpoint_target);
+                    }
+                    else
+                    {
+                        printf("\n[Batch cache checkpoint unavailable for request %d at %d tokens]\n",
+                            req->id, checkpoint_target);
+                    }
+                }
             }
             continue;
         }
@@ -6039,6 +6514,16 @@ std::string gpttype_get_chat_template()
     return std::string(model_template.data(), model_template.size() - 1);
 }
 
+std::string gpttype_get_eos_token_text()
+{
+    if(file_format != FileFormat::GGUF_GENERIC || !llama_ctx_v4)
+    {
+        return "";
+    }
+    const auto * vocab = llama_model_get_vocab(llama_get_model(llama_ctx_v4));
+    return FileFormatTokenizeID(llama_vocab_eos(vocab), file_format, true);
+}
+
 std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
                                           const std::string & tools_json,
                                           const std::string & chat_template,
@@ -6066,7 +6551,7 @@ std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
             return "";
         }
 
-        auto tmpls = common_chat_templates_init(nullptr, tmpl_src);
+        auto tmpls = common_chat_templates_init(nullptr, tmpl_src, "", gpttype_get_eos_token_text());
 
         common_chat_msg msg;
         msg.role = "user";
@@ -6076,7 +6561,7 @@ std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
         inputs.use_jinja = true;
         inputs.messages = { msg };
         inputs.tools = common_chat_tools_parse_oaicompat(tools);
-        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(tool_choice.empty() ? "auto" : tool_choice);
+        inputs.tool_choice = common_chat_tool_choice_parse_oaicompat(common_json(tool_choice.empty() ? "auto" : tool_choice), inputs.tools);
         inputs.parallel_tool_calls = parallel_tool_calls;
         inputs.add_generation_prompt = true;
         // Consume reasoning (including a <think> in the generation prompt) before tools.
@@ -6263,6 +6748,10 @@ static mtmd_bitmap * kcpp_mtmd_bitmap_init_image_from_buf(const unsigned char * 
     int ny = 0;
     int nc = 0;
     uint8_t * data = stbi_load_from_memory(buf, (int)len, &nx, &ny, &nc, 3);
+    if(data == nullptr)
+    {
+        data = kcpp_decode_webp_from_memory(buf, len, &nx, &ny, &nc, 3);
+    }
     if(data == nullptr)
     {
         printf("\nError: MTMD image failed to decode bytes.");
@@ -6492,6 +6981,178 @@ static void PrepareMediaEmbds(const int nctx, const std::vector<int> & media_int
     }
 }
 
+static int batch_reuse_cached_prefix(BatchGenerateRequest & req)
+{
+    if(!req.cache_candidate)
+    {
+        return 0;
+    }
+
+    auto clear_candidate = [&]()
+    {
+        req.cache_candidate = false;
+        req.cached_n_past = 0;
+        req.cached_tokens.clear();
+        req.cached_checkpoint.clear();
+    };
+
+    auto miss = [&](const char * reason, int rollback = -1) -> int
+    {
+        llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, -1, -1);
+        clear_candidate();
+        if(debugmode==1 && !is_quiet)
+        {
+            if(rollback >= 0)
+            {
+                printf("\n[Batch cache miss for request %d: %s (rollback %d tokens)]\n",
+                    req.id, reason, rollback);
+            }
+            else
+            {
+                printf("\n[Batch cache miss for request %d: %s]\n", req.id, reason);
+            }
+        }
+        return 0;
+    };
+
+    if(!req.media.objects.empty())
+    {
+        return miss("media request");
+    }
+    if(req.cached_n_past <= 0 || req.cached_tokens.size() != (size_t) req.cached_n_past || req.prompt_tokens.empty())
+    {
+        return miss("invalid cache metadata");
+    }
+    if(batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO)
+    {
+        return miss("context memory unavailable");
+    }
+
+    size_t common = 0;
+    const size_t common_limit = std::min(req.cached_tokens.size(), req.prompt_tokens.size());
+    while(common < common_limit && req.cached_tokens[common] == req.prompt_tokens[common])
+    {
+        common++;
+    }
+
+    // Always evaluate at least one prompt token so the request has fresh final logits.
+    const int reuse = (int) std::min(common, req.prompt_tokens.size() - 1);
+    if(reuse <= 0)
+    {
+        return miss("no reusable prefix");
+    }
+
+    const int rollback = req.cached_n_past - reuse;
+    if(rollback < 0)
+    {
+        return miss("invalid rollback distance");
+    }
+
+    auto restore_checkpoint = [&](const char * reason) -> int
+    {
+        if(req.cached_checkpoint.empty() || req.cached_checkpoint.n_tokens <= 0 ||
+           req.cached_checkpoint.n_tokens > reuse)
+        {
+            return miss(reason, rollback);
+        }
+
+        const int checkpoint_tokens = (int) req.cached_checkpoint.n_tokens;
+        if(!req.cached_checkpoint.load_tgt(llama_ctx_v4, req.slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY))
+        {
+            return miss("checkpoint restore failed", rollback);
+        }
+        if(!llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, checkpoint_tokens, -1))
+        {
+            return miss("checkpoint suffix removal failed", rollback);
+        }
+
+        req.prompt_checkpoint = std::move(req.cached_checkpoint);
+        req.cache_candidate = false;
+        req.cached_n_past = 0;
+        req.cached_tokens.clear();
+        if(debugmode==1 && !is_quiet)
+        {
+            printf("\n[Batch cache checkpoint hit for request %d: restored %d tokens instead of rolling back %d]\n",
+                req.id, checkpoint_tokens, rollback);
+        }
+        return checkpoint_tokens;
+    };
+
+    if(rollback > 0)
+    {
+        if(batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+           batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS)
+        {
+            return restore_checkpoint("no usable recurrent checkpoint");
+        }
+        if(batch_swa_size > 0)
+        {
+            const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(llama_ctx_v4), req.slot);
+            const llama_pos pos_eval = reuse;
+            const llama_pos pos_min_thold = std::max<llama_pos>(0, pos_eval - batch_swa_size + 2);
+            if(pos_min < 0 || pos_min >= pos_min_thold)
+            {
+                return restore_checkpoint("no usable SWA checkpoint");
+            }
+        }
+        if(!llama_memory_seq_rm(llama_get_memory(llama_ctx_v4), req.slot, reuse, -1))
+        {
+            return miss("sequence removal failed");
+        }
+    }
+
+    if(!req.cached_checkpoint.empty() && req.cached_checkpoint.n_tokens > 0 &&
+       req.cached_checkpoint.n_tokens <= reuse)
+    {
+        req.prompt_checkpoint = std::move(req.cached_checkpoint);
+    }
+    req.cache_candidate = false;
+    req.cached_n_past = 0;
+    req.cached_tokens.clear();
+    req.cached_checkpoint.clear();
+    if(debugmode==1 && !is_quiet)
+    {
+        printf("\n[Batch cache hit for request %d: reused %d tokens, rollback %d]\n", req.id, reuse, rollback);
+    }
+    return reuse;
+}
+
+static bool batch_capture_prompt_checkpoint(BatchGenerateRequest & req, int n_tokens)
+{
+    if(n_tokens <= 0 || req.slot < 0 || req.n_past != n_tokens || !llama_ctx_v4)
+    {
+        return false;
+    }
+
+    const llama_pos pos_min = llama_memory_seq_pos_min(llama_get_memory(llama_ctx_v4), req.slot);
+    const llama_pos pos_max = llama_memory_seq_pos_max(llama_get_memory(llama_ctx_v4), req.slot);
+    if(pos_min < 0 || pos_max < 0)
+    {
+        return false;
+    }
+
+    try
+    {
+        common_prompt_checkpoint checkpoint{};
+        checkpoint.update_pos(n_tokens, pos_min, pos_max);
+        checkpoint.update_tgt(llama_ctx_v4, req.slot, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        if(checkpoint.empty())
+        {
+            return false;
+        }
+        req.prompt_checkpoint = std::move(checkpoint);
+        return true;
+    }
+    catch(const std::exception & error)
+    {
+        if(debugmode==1 && !is_quiet)
+        {
+            printf("\n[Batch cache checkpoint failed for request %d: %s]\n", req.id, error.what());
+        }
+        return false;
+    }
+}
+
 static bool batch_prepare_request(BatchGenerateRequest & req)
 {
     ApplyPromptFormatAdjustments(req.prompt_added_memory, req.prompt);
@@ -6596,9 +7257,30 @@ static bool batch_prepare_request(BatchGenerateRequest & req)
     }
 
     req.prompt_token_count = req.prompt_tokens.size();
+    const int reused_tokens = batch_reuse_cached_prefix(req);
+    req.reused_prompt_token_count = reused_tokens;
+    req.prompt_pos = reused_tokens;
+    req.n_past = reused_tokens;
+    req.checkpoint_target = -1;
+    const bool needs_checkpoint = req.media.objects.empty() &&
+        (batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+         batch_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS || batch_swa_size > 0);
+    if(needs_checkpoint && req.prompt_tokens.size() > 1)
+    {
+        const int checkpoint_target = std::max(1, (int) req.prompt_tokens.size() - batch_checkpoint_prompt_tail);
+        if(reused_tokens >= checkpoint_target)
+        {
+            if(batch_capture_prompt_checkpoint(req, reused_tokens) && debugmode==1 && !is_quiet)
+            {
+                printf("\n[Batch cache checkpoint captured for request %d at %d tokens]\n", req.id, reused_tokens);
+            }
+        }
+        else
+        {
+            req.checkpoint_target = checkpoint_target;
+        }
+    }
     req.sampler = batch_build_sampler(req);
-    req.prompt_pos = 0;
-    req.n_past = 0;
     req.has_pending = false;
     req.i_batch = -1;
     req.i_batch_is_prefill = false;
@@ -6776,7 +7458,7 @@ static bool smartcache_prefix_compatible(const std::vector<gpt_vocab::id> & a, c
     return true;
 }
 
-static int get_nearby_compatible_smartcache_slot()
+static int get_nearby_compatible_smartcache_slot(bool earlier_only = false)
 {
     int best_slot = -1;
     size_t best_size = (size_t)-1;
@@ -6793,6 +7475,10 @@ static int get_nearby_compatible_smartcache_slot()
             continue;
         }
         const size_t slot_size = slot_tokens.size();
+        if(earlier_only && slot_size > currctxsize)
+        {
+            continue;
+        }
         const size_t distance = slot_size > currctxsize ? slot_size - currctxsize : currctxsize - slot_size;
         if(distance > smartcache_snapshot_min_spacing)
         {
@@ -6852,7 +7538,7 @@ int smartcache_quick_snapshot(int specific_slot = -1)
     }
 }
 
-static bool smartcache_switch_slot(int slot)
+static bool smartcache_switch_slot(int slot, bool is_recurrent = false)
 {
     if(!smartcache_slot_usable(slot))
     {
@@ -6860,7 +7546,12 @@ static bool smartcache_switch_slot(int slot)
     }
     if(current_context_tokens.size() > 32)
     {
-        const int identical_slot = get_identical_existing_slot();
+        int identical_slot = get_identical_existing_slot();
+        if(identical_slot < 0 && is_recurrent)
+        {
+            // A nearby earlier prefix already preserves this branch for replay.
+            identical_slot = get_nearby_compatible_smartcache_slot(true);
+        }
         if(identical_slot >= 0)
         {
             touch_slot(identical_slot);
@@ -7415,6 +8106,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 int bestslot = -1;
                 int bestlen = 0;
                 int identical_slot = get_identical_existing_slot(); //see if the slot already exists
+                if(identical_slot < 0)
+                {
+                    identical_slot = get_nearby_compatible_smartcache_slot(true);
+                }
                 // printf("\n\nEMBD_INPUT: %d\n",embd_inp.size());
                 // for(int x=0;x<embd_inp.size();++x)
                 // {
@@ -7441,7 +8136,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 }
                 if(bestslot!=-1) //found a good slot to load
                 {
-                    if(smartcache_switch_slot(bestslot) && !is_quiet)
+                    if(smartcache_switch_slot(bestslot, true) && !is_quiet)
                     {
                         printf("\n[SmartCache RNN Match of %d tokens restored from slot %d]\n",bestlen,bestslot);
                     }
@@ -7462,7 +8157,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             if(!is_quiet)
                             {
-                                printf("\n[SmartCache RNN No Match, Already saved in slot %d]\n",identical_slot);
+                                printf("\n[SmartCache RNN No Match, Context covered by slot %d]\n",identical_slot);
                             }
                             touch_slot(identical_slot);
                         }
@@ -7563,9 +8258,13 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         n_past -=1;
                         embd_inp.insert(embd_inp.begin(), 1, tail);
                     }
-                    else if(maxedpos==n_past)
+                    else if(maxedpos>=n_past)
                     {
-                        n_past += 1;
+                        // Recurrent state restores can retain a position cursor that is
+                        // ahead of the logical token count (and the gap can accumulate
+                        // over multiple cache-only turns). Always resume after the
+                        // memory module's actual last position.
+                        n_past = maxedpos + 1;
                     }
                     //it is generally preferable to not have the embd_inp array empty unless doing so would cause an error
                     // if(embd_inp.size()==0 && current_context_tokens.size()>0)
@@ -7587,21 +8286,6 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
         bool attempted_fastforward = false;
         if(!blank_prompt) //special case for blank prompts, no fast forward or shifts
         {
-            int ff_swa_retain_amount = 0; //a hack for SWA to improve coherency for illegal rewinds
-            if(triggerff && !kcpp_data->swa_full && (file_format == FileFormat::GGUF_GENERIC))
-            {
-                const int swa_pos_min = llama_memory_seq_pos_min(llama_get_memory(llama_ctx_v4), 0); //this is the furthest back we can rewind to.
-                int goal_npast = ComputeSharedPrefixLength(current_context_tokens,embd_inp); //this is where we want to rewind to.
-                goal_npast -= 4;
-                goal_npast = goal_npast < 0 ? 0 : goal_npast;
-                if (swa_pos_min < 0 || goal_npast <= swa_pos_min) {
-                    ff_swa_retain_amount = kcpp_active_swa_size;
-                    if (debugmode==1 && !is_quiet)
-                    {
-                         printf("\nNote: SWA context cannot be reused (Desired n_past=%d, SWA lowest n_past=%d), to avoid this, disable SWA or increase SWA padding), output may degrade.\n", goal_npast, swa_pos_min);
-                    }
-                }
-            }
             if(triggerff && kcpp_data->use_contextshift && (file_format == FileFormat::GGUF_GENERIC) && !media_data_changed)
             {
                 DoContextShifting(llama_ctx_v4, draft_ctx, current_context_tokens, embd_inp, inputs.max_length, nctx, false);
@@ -7611,7 +8295,48 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
             {
                 embd_inp_before_fastforward = embd_inp;
                 attempted_fastforward = true;
-                ContextFastForward(current_context_tokens, embd_inp, n_past, last_n_tokens, nctx, smartcontext, triggersc, false, 4, ff_swa_retain_amount);
+                ContextFastForward(current_context_tokens, embd_inp, n_past, last_n_tokens, nctx, smartcontext, triggersc, false, 4, 0);
+                if(n_past > 0 && !kcpp_data->swa_full && file_format == FileFormat::GGUF_GENERIC)
+                {
+                    const auto * model = llama_get_model(llama_ctx_v4);
+                    const int swa_window = llama_model_n_swa(model);
+                    if(swa_window > 0)
+                    {
+                        const auto memory = llama_get_memory(llama_ctx_v4);
+                        const int swa_pos_min = llama_memory_seq_pos_min(memory, 0);
+                        const int swa_pos_max = llama_memory_seq_pos_max(memory, 0);
+                        // Chunked attention (Llama 4) only needs history within the current chunk.
+                        const bool chunked_swa = model->hparams.swa_type == LLAMA_SWA_TYPE_CHUNKED;
+                        const int required_start = chunked_swa ? (n_past / swa_window) * swa_window
+                                                               : std::max(0, n_past - (swa_window - 1));
+                        if(required_start < n_past &&
+                           (swa_pos_min < 0 || swa_pos_min > required_start || swa_pos_max < n_past - 1))
+                        {
+                            // Replay unchanged tokens before the reuse point, regardless of the new
+                            // suffix length. Use the attention window, not padded cache capacity.
+                            constexpr float swa_warmup_multiplier = 2.0f;
+                            const int warmup_tokens = (int)(swa_window * swa_warmup_multiplier);
+                            // Replaying from a chunk boundary avoids missing local dependencies there.
+                            const int warmup_start = chunked_swa ? required_start : std::max(0, n_past - warmup_tokens);
+                            embd_inp.insert(embd_inp.begin(), current_context_tokens.begin() + warmup_start,
+                                            current_context_tokens.begin() + n_past);
+
+                            // Rebuild repetition history at the earlier position; replay adds the rest.
+                            std::fill(last_n_tokens.begin(), last_n_tokens.end(), 0);
+                            const int history_count = std::min(warmup_start, (int)last_n_tokens.size());
+                            std::copy(current_context_tokens.begin() + warmup_start - history_count,
+                                      current_context_tokens.begin() + warmup_start,
+                                      last_n_tokens.end() - history_count);
+                            if(debugmode==1 && !is_quiet)
+                            {
+                                printf("\nNote: SWA warmup: replaying %d cached tokens from %d to %d (window=%d, available=%d..%d); %s recovery.\n",
+                                       n_past - warmup_start, warmup_start, n_past, swa_window, swa_pos_min, swa_pos_max,
+                                       chunked_swa ? "chunk-aligned" : "approximate");
+                            }
+                            n_past = warmup_start;
+                        }
+                    }
+                }
             }
         }
         if(file_format == FileFormat::GGUF_GENERIC)
@@ -7809,7 +8534,10 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
                     guidance_n_past += 1;
                 }
-                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 || grammar!=nullptr || startedsampling==false) //for large batch, or if no draft model, PP/TG as usual
+                // An exact cache hit skips prefill, so DSpark needs a fresh anchor from a normal decode.
+                const bool dspark_needs_anchor = draft_spec_type_active == COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK && !firstdecodedone;
+                if(embd.size()!=1 || draft_ctx==nullptr || draft_spec==nullptr || remaining_tokens<=1 ||
+                    grammar!=nullptr || !startedsampling || dspark_needs_anchor)
                 {
                     draft_used = false;
                     kcpp_embd_batch batch = kcpp_embd_batch(embd, n_past, use_mrope, draft_is_mtp);
@@ -7884,9 +8612,9 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                     }
 
                 } else { //individual tokens AND speculative is used (generation)
-                    draft_used = true;
                     draft_results = speculative_decoding_eval_chunk(llama_ctx_v4, embd, n_past);
                     evalres = draft_results.draft_success;
+                    draft_used = evalres && draft_results.drafted_amount > 0;
                     if(debugmode==1 && !is_quiet)
                     {
                         if(!evalres)
@@ -7904,8 +8632,15 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                 if (file_format == FileFormat::RWKV_1)
                 {
                     evalres = rwkv_v2_eval(rwkv_ctx_v2, embd[0], rwkv_ctx_v2->state_in, rwkv_ctx_v2->state_out, rwkv_ctx_v2->logits_out);
-                    memcpy(logits.data(), rwkv_ctx_v2->logits_out, sizeof(float) * rwkv_vocab.size());
-                    rwkv_ctx_v2->state_in = rwkv_ctx_v2->state_out;
+                    if (evalres && rwkv_vocab.size() <= rwkv_v2_get_logits_buffer_element_count(rwkv_ctx_v2))
+                    {
+                        memcpy(logits.data(), rwkv_ctx_v2->logits_out, sizeof(float) * rwkv_vocab.size());
+                        rwkv_ctx_v2->state_in = rwkv_ctx_v2->state_out;
+                    }
+                    else
+                    {
+                        evalres = false;
+                    }
                 }
                 else
                 {
@@ -7919,8 +8654,15 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         evalres = rwkv_eval(rwkv_ctx_v3, GetThreadsToUse(blasmode), embd[0], rwkv_ctx_v3->state_in, rwkv_ctx_v3->state_out, ignoreLogits?nullptr:rwkv_ctx_v3->logits_out);
                     }
 
-                    memcpy(logits.data(), rwkv_ctx_v3->logits_out, sizeof(float) * rwkv_vocab.size());
-                    rwkv_ctx_v3->state_in = rwkv_ctx_v3->state_out;
+                    if (evalres && rwkv_vocab.size() <= rwkv_get_logits_buffer_element_count(rwkv_ctx_v3))
+                    {
+                        memcpy(logits.data(), rwkv_ctx_v3->logits_out, sizeof(float) * rwkv_vocab.size());
+                        rwkv_ctx_v3->state_in = rwkv_ctx_v3->state_out;
+                    }
+                    else
+                    {
+                        evalres = false;
+                    }
                 }
             }
             else if(file_format==FileFormat::GPT2_1)
@@ -8193,10 +8935,6 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         std::string realtok = FileFormatTokenizeID(id, file_format, true);
                         printf("(Draft Bonus): Actual=%d (%s)\n",id,realtok.c_str());
                     }
-                }
-
-                if (grammar != nullptr) {
-                    grammar_accept_token(file_format, n_vocab, grammar, id);
                 }
 
                 if (!last_n_tokens.empty())
@@ -8472,15 +9210,23 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         }
                         if(curr_media_index < (int) media_objects.size())
                         {
-                            //note: no handling for draft_ctx as we don't support vision for it
+                            // Synchronize media text with supported speculative backends.
                             if(include_media_header && introsize>0)
                             {
                                 //added at the start of everything
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_intro, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media intro: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -8494,10 +9240,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (start_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_start_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -8535,10 +9289,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                             if (end_size > 0) {
                                 //add a separator between each image
                                 kcpp_embd_batch batch = kcpp_embd_batch(media_objects[curr_media_index].chunk_end_seq, n_past, use_mrope, false);
-                                auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                                auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                                 if(evr!=0)
                                 {
                                     printf("\nError when appending media separator: %d\n",evr);
+                                    media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                    output.text = nullptr;
+                                    output.status = 0;
+                                    output.prompt_tokens = output.completion_tokens = 0;
+                                    last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                    output.stopreason = last_stop_reason;
+                                    generation_finished = true;
+                                    return output;
                                 }
                                 else
                                 {
@@ -8552,10 +9314,18 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
                         {
                             //added after all media but before prompt
                             kcpp_embd_batch batch = kcpp_embd_batch(media_outro, n_past, use_mrope, false);
-                            auto evr = llama_decode(llama_ctx_v4, batch.batch);
+                            auto evr = kcpp_speculative_media_enabled() ? kcpp_decode_main_and_spec(llama_ctx_v4, batch.batch) : llama_decode(llama_ctx_v4, batch.batch);
                             if(evr!=0)
                             {
                                 printf("\nError when appending media outro: %d\n",evr);
+                                media_composite_image_signature = ""; // Force media reevaluation after a partial decode.
+                                output.text = nullptr;
+                                output.status = 0;
+                                output.prompt_tokens = output.completion_tokens = 0;
+                                last_stop_reason = stop_reason::ERROR_ENCOUNTERED;
+                                output.stopreason = last_stop_reason;
+                                generation_finished = true;
+                                return output;
                             }
                             else
                             {

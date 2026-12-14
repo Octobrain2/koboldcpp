@@ -24,7 +24,9 @@ import base64
 import struct
 import json
 import sys
+import http.client
 import http.server
+import ssl
 import time
 import asyncio
 import socket
@@ -41,6 +43,7 @@ from typing import Any, Dict, Optional, Tuple
 import shutil
 import subprocess
 import gzip
+import zlib
 import queue
 
 # constants
@@ -53,10 +56,11 @@ bias_min_value = -100.0
 bias_max_value = 100.0
 logprobs_max = 10
 default_draft_amount = 4
-default_ttsmaxlen = 4096
+default_ttsmaxlen = 8192
 default_embeddingsmaxctx = 4096
 default_visionmaxres = 1024
-net_save_slots = 12
+tools_max_temperature = 1.0 #chat requests with tools are clamped to this temperature; the horde worker declares it as a limit
+net_save_slots = 20
 savestate_limit_default = 5
 savestate_limit = 0 #savestate slots start at 0, only set when load model
 default_vae_tile_threshold = 512
@@ -72,6 +76,45 @@ queue_concurrent_limit = 10
 swa_padding_default = 0
 default_reqtimeout = 600 # 10 min default
 default_maxctx = 16384
+
+
+class RequestBodyEncodingError(ValueError):
+    pass
+
+
+class RequestBodyTooLargeError(ValueError):
+    pass
+
+
+def decode_request_body(body, content_encoding, max_size):
+    """Decode HTTP Content-Encoding values while bounding expanded payload size."""
+    encodings = [encoding.strip().lower() for encoding in (content_encoding or "").split(",") if encoding.strip()]
+    decoded = body
+    for encoding in reversed(encodings):
+        if encoding == "identity":
+            continue
+        if encoding in ("gzip", "x-gzip"):
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            decompressor = zlib.decompressobj()
+        else:
+            raise RequestBodyEncodingError(f"Unsupported Content-Encoding: {encoding}")
+
+        try:
+            decoded = decompressor.decompress(decoded, max_size + 1)
+            if len(decoded) > max_size:
+                raise RequestBodyTooLargeError(f"Decompressed request body exceeds {max_size} bytes")
+            decoded += decompressor.flush(max_size + 1 - len(decoded))
+        except RequestBodyTooLargeError:
+            raise
+        except zlib.error as e:
+            raise RequestBodyEncodingError(f"Invalid {encoding} request body: {e}") from e
+
+        if len(decoded) > max_size:
+            raise RequestBodyTooLargeError(f"Decompressed request body exceeds {max_size} bytes")
+        if not decompressor.eof or decompressor.unused_data:
+            raise RequestBodyEncodingError(f"Invalid {encoding} request body")
+    return decoded
 
 def parse_reqtimeout(value):
     try:
@@ -90,7 +133,7 @@ dry_seq_break_max = 128
 extra_images_max = 4 # for kontext/qwen img
 
 # global vars
-KcppVersion = "1.123.1"
+KcppVersion = "1.126.2"
 showdebug = True
 kcpp_instance = None #global running instance
 global_memory = {"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":"initial_model", "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False}
@@ -98,10 +141,14 @@ using_gui_launcher = False
 cli_arg_overrides = set()
 
 handle = None
+common_backend_handle = None
+backend_variant_handle = None
+dll_directory_handles = []
 friendlymodelname = "inactive"
 friendlysdmodelname = "inactive"
 friendlyembeddingsmodelname = "inactive"
 autoswapmode = False
+autoswap_music = {}
 textName = None
 sttName = None
 ttsName = None
@@ -113,6 +160,9 @@ lastgeneratedcomfyimg = b''
 lastgeneratedcachedpayload = b''
 lastgeneratedcachedpayloadkey = ''
 currgenimgkey = ''
+image_recovery_lock = threading.Lock()
+sdcpp_current_job = None
+sdcpp_last_job = None
 lastuploadedcomfyimg = b''
 fullsdmodelpath = ""  #if empty, it's not initialized
 password = "" #if empty, no auth key required
@@ -128,7 +178,7 @@ imglora_cached = True
 imglora_initial_fixed = True
 maxctx = default_maxctx
 maxhordectx = 0 #set to whatever maxctx is if 0
-maxhordelen = 1024
+maxhordelen = default_genlen
 modelbusy = threading.Lock()
 token_count_lock = threading.Lock()
 detokenize_lock = threading.Lock()
@@ -161,12 +211,15 @@ has_audio_support = False
 has_vision_support = False
 has_whisper = False
 cached_chat_template = None
+cached_eos_token = ""
 cached_sd_info = {}
 cached_sd_custom_sigmas = {}
 cached_jinja_kwargs = None
 savedata_obj = None
+savedata_lock = threading.Lock()
 mcp_connections = [] #every element is linked to one mcp source, contains obj {"client":obj, "tools":[]}
 mcp_lock = threading.Lock()
+MCP_AGENT_LAUNCH_WAIT_SECONDS = 10
 multiplayer_story_data_compressed = None #stores the full compressed story of the current multiplayer session
 multiplayer_turn_major = 1 # to keep track of when a client needs to sync their stories
 multiplayer_turn_minor = 1
@@ -174,6 +227,7 @@ multiplayer_dataformat = "" # used to tell what is the data payload in saved sto
 multiplayer_lastactive = {} # timestamp of last activity for each unique player
 websearch_lastquery = ""
 websearch_lastresponse = []
+KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME = "koboldcpp_websearch"
 preloaded_story = None
 chatcompl_adapter = None
 chatcompl_adapter_list = None #if using autoguess, will populate this will potential adapters
@@ -188,6 +242,7 @@ embedded_musicui = None
 embedded_musicui_gz = None
 preloaded_custom_jinja = ""
 voicebank = {}
+voice_transcript_cache = {}
 voicelist = ["kobo","cheery","sleepy","shouty","chatty"]
 sslvalid = False
 nocertify = False
@@ -204,7 +259,8 @@ thinkformats = [{"start":"<|channel|>analysis<|message|>","end":"<|start|>assist
                 {"start":"<seed:think>","end":"</seed:think>"},
                 {"start":"<|START_THINKING|>","end":"<|END_THINKING|>"},
                 {"start":"<|channel>thought","end":"<channel|>"},
-                {"start":"[THINK]","end":"[/THINK]"}]
+                {"start":"[THINK]","end":"[/THINK]"},
+                {"start":"<|content_thinking|>","end":"<|end_message|>","shared_end":True}]
 tool_call_pairs = [ #third element is optional str to match in chat template before we use this pair, fourth element is whether its stream-handleable
     ("<tool_call>", "</tool_call>", None, True), #qwen, glm
     ("<seed:tool_call>", "</seed:tool_call>", None, True), #seed oss
@@ -217,6 +273,7 @@ tool_call_pairs = [ #third element is optional str to match in chat template bef
     ("<tool_calls>", "</tool_calls>", "[BEGIN FINAL RESPONSE]", True), #apriel
     ("<|START_ACTION|>", "<|END_ACTION|>", "<|START_OF_TURN_TOKEN|>", True), #cohere
     ("<atem:function_calls>", "</atem:function_calls>", "<|eom|>", True), #muse glimmer
+    ("<|content_invoke_tool_json|>", "<|end_message|>", None, True), #inkling
     ("[TOOL_CALLS]", "", None, True), #devstral, mistral
 ]
 
@@ -227,6 +284,14 @@ address_header_formats = [
         "tail_start_pattern": r'(?:^|<\|start\|>assistant)\s*to=[^\s<]*$',
         "tail_message_pattern": r'(?:^|<\|start\|>assistant)\s*to=[^\s<]*',
         "tail_message_tag": "<|message|>",
+    },
+    {
+        "required": ["<|message_model|>"],
+        "markers": ["<|message_model|>", "<|content_text|>", "<|end_message|>"],
+        "pattern": r'<\|message_model\|>[^<]*(?=<\|content_invoke_tool_json\|>)',
+        "tail_start_pattern": r'<\|message_model\|>[^<]*$',
+        "tail_message_pattern": r'<\|message_model\|>[^<]*',
+        "tail_message_tag": "<|content_invoke_tool_json|>",
     },
 ]
 
@@ -239,7 +304,10 @@ def strip_address_headers(text):
     if not text:
         return text
     for fmt in active_address_header_formats():
-        text = re.sub(fmt["pattern"], '', text)
+        if fmt.get("pattern"):
+            text = re.sub(fmt["pattern"], '', text)
+        for marker in fmt.get("markers", []):
+            text = text.replace(marker, '')
     return text
 
 def split_address_header_tail(text, stream_done=False):
@@ -247,6 +315,12 @@ def split_address_header_tail(text, stream_done=False):
         return text, ""
     tail = ""
     for fmt in active_address_header_formats():
+        for marker in fmt.get("markers", []):
+            for n in range(1, len(marker)):
+                if text.endswith(marker[:n]) and n > len(tail):
+                    tail = marker[:n]
+        if not fmt.get("tail_start_pattern"):
+            continue
         start_match = re.search(fmt["tail_start_pattern"], text)
         msg_tail = fmt["tail_message_tag"]
         for n in range(1, len(msg_tail)):
@@ -269,12 +343,15 @@ deprecated_keys = {
     "nopipelineparallel",
     "sdnotile",
     "sdt5xxl",
+    "sdvaecpu",
+    "sdclipgpu",
     "forceversion",
     "sdgendefaults",
     "flashattention",
     "useswa",
     "jinja_tools",
     "multiuser",
+    "whispermodel",
 }
 
 saved_stdout = None
@@ -377,7 +454,11 @@ class load_model_inputs(ctypes.Structure):
                 ("debugmode", ctypes.c_int),
                 ("continuous_batching_slots", ctypes.c_int),
                 ("rpc_mode", ctypes.c_int),
-                ("rpc_targets", ctypes.c_char_p)]
+                ("rpc_targets", ctypes.c_char_p),
+                ("lazy_mode", ctypes.c_int),
+                ("moe_cache_mib", ctypes.c_int),
+                ("parallel_total_context", ctypes.c_int),
+                ("no_op_offload", ctypes.c_bool)]
 
 class generation_inputs(ctypes.Structure):
     _fields_ = [("seed", ctypes.c_int),
@@ -445,79 +526,12 @@ class generation_outputs(ctypes.Structure):
                 ("text", ctypes.c_char_p)]
 
 class sd_load_model_inputs(ctypes.Structure):
-    _fields_ = [("model_filename", ctypes.c_char_p),
-                ("executable_path", ctypes.c_char_p),
-                ("backend", ctypes.c_char_p),
-                ("threads", ctypes.c_int),
-                ("quant", ctypes.c_int),
-                ("flash_attention", ctypes.c_bool),
-                ("params_backend", ctypes.c_char_p),
-                ("use_mmap", ctypes.c_bool),
-                ("diffusion_conv_direct", ctypes.c_bool),
-                ("vae_conv_direct", ctypes.c_bool),
-                ("taesd", ctypes.c_bool),
-                ("tiled_vae_threshold", ctypes.c_int),
-                ("llm_filename", ctypes.c_char_p),
-                ("clip1_filename", ctypes.c_char_p),
-                ("clip2_filename", ctypes.c_char_p),
-                ("vae_filename", ctypes.c_char_p),
-                ("audio_vae_filename", ctypes.c_char_p),
-                ("lora_len", ctypes.c_int),
-                ("lora_filenames", ctypes.POINTER(ctypes.c_char_p)),
-                ("lora_multipliers", ctypes.POINTER(ctypes.c_float)),
-                ("lora_apply_mode", ctypes.c_int),
-                ("photomaker_filename", ctypes.c_char_p),
-                ("upscaler_filename", ctypes.c_char_p),
-                ("img_hard_limit", ctypes.c_int),
-                ("img_soft_limit", ctypes.c_int),
-                ("max_vram", ctypes.c_char_p),
-                ("split_mode", ctypes.c_char_p),
-                ("auto_fit", ctypes.c_bool),
-                ("devices_override", ctypes.c_char_p),
-                ("quiet", ctypes.c_bool),
-                ("debugmode", ctypes.c_int)]
+    _fields_ = [("quiet", ctypes.c_bool),
+                ("debugmode", ctypes.c_int),
+                ("params_json", ctypes.c_char_p)]
 
 class sd_generation_inputs(ctypes.Structure):
-    _fields_ = [("prompt", ctypes.c_char_p),
-                ("negative_prompt", ctypes.c_char_p),
-                ("init_images", ctypes.c_char_p),
-                ("mask", ctypes.c_char_p),
-                ("video_start_frame", ctypes.c_char_p),
-                ("video_end_frame", ctypes.c_char_p),
-                ("extra_images_len", ctypes.c_int),
-                ("extra_images", ctypes.POINTER(ctypes.c_char_p)),
-                ("ref_audios_len", ctypes.c_int),
-                ("ref_audios", ctypes.POINTER(ctypes.c_char_p)),
-                ("flip_mask", ctypes.c_bool),
-                ("denoising_strength", ctypes.c_float),
-                ("cfg_scale", ctypes.c_float),
-                ("distilled_guidance", ctypes.c_float),
-                ("shifted_timestep", ctypes.c_int),
-                ("flow_shift", ctypes.c_float),
-                ("sample_steps", ctypes.c_int),
-                ("width", ctypes.c_int),
-                ("height", ctypes.c_int),
-                ("seed", ctypes.c_int),
-                ("sample_method", ctypes.c_char_p),
-                ("scheduler", ctypes.c_char_p),
-                ("eta", ctypes.c_float),
-                ("extra_sample_args", ctypes.c_char_p),
-                ("ref_image_args", ctypes.c_char_p),
-                ("clip_skip", ctypes.c_int),
-                ("vid_req_frames", ctypes.c_int),
-                ("vid_fps", ctypes.c_int),
-                ("video_output_type", ctypes.c_int),
-                ("remove_limits", ctypes.c_bool),
-                ("circular_x", ctypes.c_bool),
-                ("circular_y", ctypes.c_bool),
-                ("cache_mode", ctypes.c_char_p),
-                ("cache_options", ctypes.c_char_p),
-                ("upscale", ctypes.c_bool),
-                ("lora_len", ctypes.c_int),
-                ("lora_filenames", ctypes.POINTER(ctypes.c_char_p)),
-                ("lora_multipliers", ctypes.POINTER(ctypes.c_float)),
-                ("custom_sigmas", ctypes.POINTER(ctypes.c_float)),
-                ("custom_sigmas_count", ctypes.c_int)]
+    _fields_ = [("params_json", ctypes.c_char_p)]
 
 class sd_generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -528,8 +542,7 @@ class sd_generation_outputs(ctypes.Structure):
                 ("info", ctypes.c_char_p)]
 
 class sd_upscale_inputs(ctypes.Structure):
-    _fields_ = [("init_images", ctypes.c_char_p),
-                ("upscaling_resize", ctypes.c_int)]
+    _fields_ = [("params_json", ctypes.c_char_p)]
 
 class sd_info_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -537,6 +550,7 @@ class sd_info_outputs(ctypes.Structure):
 
 class whisper_load_model_inputs(ctypes.Structure):
     _fields_ = [("model_filename", ctypes.c_char_p),
+                ("aligner_filename", ctypes.c_char_p),
                 ("executable_path", ctypes.c_char_p),
                 ("kcpp_main_gpu", ctypes.c_int),
                 ("devices_override", ctypes.c_char_p),
@@ -547,11 +561,13 @@ class whisper_generation_inputs(ctypes.Structure):
     _fields_ = [("prompt", ctypes.c_char_p),
                 ("audio_data", ctypes.c_char_p),
                 ("suppress_non_speech", ctypes.c_bool),
-                ("langcode", ctypes.c_char_p)]
+                ("langcode", ctypes.c_char_p),
+                ("audiocpp_extra_params_json", ctypes.c_char_p)]
 
 class whisper_generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
-                ("data", ctypes.c_char_p)]
+                ("data", ctypes.c_char_p),
+                ("metadata_json", ctypes.c_char_p)]
 
 class tts_load_model_inputs(ctypes.Structure):
     _fields_ = [("threads", ctypes.c_int),
@@ -576,7 +592,9 @@ class tts_generation_inputs(ctypes.Structure):
                 ("reference_audio", ctypes.c_char_p),
                 ("speaker_instruction", ctypes.c_char_p),
                 ("language", ctypes.c_char_p),
-                ("use_mp3", ctypes.c_bool)]
+                ("use_mp3", ctypes.c_bool),
+                ("reference_text", ctypes.c_char_p),
+                ("audiocpp_extra_params_json", ctypes.c_char_p)]
 
 class tts_generation_outputs(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int),
@@ -866,7 +884,8 @@ class MCPHTTPClient:
 def getdirpath():
     return os.path.dirname(os.path.realpath(__file__))
 def getabspath():
-    return os.path.dirname(os.path.abspath(__file__))
+    # Installed launchers may be symlinks in PREFIX/bin.
+    return getdirpath()
 def file_exists(filename):
     return os.path.exists(os.path.join(getdirpath(), filename))
 
@@ -945,6 +964,7 @@ lib_cublas = pick_existant_file("koboldcpp_cublas.dll","koboldcpp_cublas.so")
 lib_hipblas = pick_existant_file("koboldcpp_hipblas.dll","koboldcpp_hipblas.so")
 lib_vulkan = pick_existant_file("koboldcpp_vulkan.dll","koboldcpp_vulkan.so")
 lib_vulkan_noavx2 = pick_existant_file("koboldcpp_vulkan_noavx2.dll","koboldcpp_vulkan_noavx2.so")
+lib_common = pick_existant_file("koboldcpp_common.dll","koboldcpp_common.so")
 libname = ""
 lib_option_pairs = [
     (lib_default, "Use CPU"),
@@ -959,7 +979,7 @@ default_option, cublas_option, hipblas_option, vulkan_option, noavx2_option, vul
 runopts = [opt for lib, opt in lib_option_pairs if file_exists(lib)]
 
 def init_library():
-    global handle, args, libname
+    global handle, args, libname, common_backend_handle, backend_variant_handle, dll_directory_handles
     global lib_default,lib_failsafe,lib_noavx2,lib_vulkan_failsafe,lib_cublas,lib_hipblas,lib_vulkan,lib_vulkan_noavx2
 
     libname = lib_default
@@ -1000,19 +1020,53 @@ def init_library():
 
     #add all potential paths
     if os.name=='nt':
-        os.add_dll_directory(dir_path)
-        os.add_dll_directory(abs_path)
-        os.add_dll_directory(os.getcwd())
+        dll_directory_handles.append(os.add_dll_directory(dir_path))
+        dll_directory_handles.append(os.add_dll_directory(abs_path))
+        dll_directory_handles.append(os.add_dll_directory(os.getcwd()))
         if libname == lib_cublas and "CUDA_PATH" in os.environ:
             newpath = os.path.join(os.environ["CUDA_PATH"], "bin")
             if os.path.exists(newpath):
-                os.add_dll_directory(newpath)
+                dll_directory_handles.append(os.add_dll_directory(newpath))
         if libname == lib_hipblas and "HIP_PATH" in os.environ:
             newpath = os.path.join(os.environ["HIP_PATH"], "bin")
             if os.path.exists(newpath):
-                os.add_dll_directory(newpath)
+                dll_directory_handles.append(os.add_dll_directory(newpath))
 
-    handle = ctypes.CDLL(os.path.join(dir_path, libname))
+    # GNU/MinGW variants contain only the ISA/backend-specific runtime.  The
+    # public API and all portable model code live in koboldcpp_common.  CUDA and
+    # HIP remain monolithic for now, as do older/pre-commonized distributions.
+    use_common_library = (
+        file_exists(lib_common)
+        and libname not in (lib_cublas, lib_hipblas)
+    )
+
+    if use_common_library:
+        backend_path = os.path.join(dir_path, libname)
+        common_path = os.path.join(dir_path, lib_common)
+        if os.name == 'nt':
+            # Each backend directory contains a tiny, fixed-name PE forwarder.
+            # It routes common's imports to the selected, descriptively named
+            # backend DLL without creating or renaming anything at runtime.
+            backend_stem = os.path.splitext(os.path.basename(libname))[0]
+            route_dir = os.path.join(dir_path, "backend_routes", backend_stem)
+            route_path = os.path.join(route_dir, "koboldcpp_backend.dll")
+            if not os.path.isfile(route_path):
+                raise FileNotFoundError("Missing backend route DLL: " + route_path)
+            dll_directory_handles.append(os.add_dll_directory(route_dir))
+            # Load the actual backend by absolute path before its forwarder.
+            # Windows 7 does not reliably apply AddDllDirectory search paths
+            # while resolving a forwarded export's target DLL.
+            backend_variant_handle = ctypes.CDLL(backend_path)
+            common_backend_handle = ctypes.CDLL(route_path)
+            handle = ctypes.CDLL(common_path)
+        else:
+            # Every variant has the common koboldcpp_backend.so SONAME. Loading
+            # the selected file globally satisfies koboldcpp_common's dependency.
+            common_backend_handle = ctypes.CDLL(backend_path, mode=ctypes.RTLD_GLOBAL)
+            handle = ctypes.CDLL(common_path)
+        print("Loaded shared common library: " + lib_common)
+    else:
+        handle = ctypes.CDLL(os.path.join(dir_path, libname))
 
     handle.load_model.argtypes = [load_model_inputs]
     handle.load_model.restype = ctypes.c_bool
@@ -1057,6 +1111,9 @@ def init_library():
     handle.token_count.restype = token_count_outputs
     handle.get_pending_output.restype = ctypes.c_char_p
     handle.get_chat_template.restype = ctypes.c_char_p
+    if hasattr(handle, "get_eos_token_text"):
+        handle.get_eos_token_text.restype = ctypes.c_char_p
+        handle.get_eos_token_text.argtypes = []
     handle.parse_chat_tool_calls.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_bool, ctypes.c_bool]
     handle.parse_chat_tool_calls.restype = ctypes.c_char_p
 
@@ -1075,8 +1132,8 @@ def init_library():
     handle.sd_load_model.restype = ctypes.c_bool
     handle.sd_generate.argtypes = [sd_generation_inputs]
     handle.sd_generate.restype = sd_generation_outputs
-    handle.sd_upscale.argtypes = [sd_upscale_inputs]
-    handle.sd_upscale.restype = sd_generation_outputs
+    handle.sd_upscale_image.argtypes = [sd_upscale_inputs]
+    handle.sd_upscale_image.restype = sd_generation_outputs
     handle.sd_get_info.argtypes = []
     handle.sd_get_info.restype = sd_info_outputs
     handle.sd_abort_generation.argtypes = []
@@ -1089,10 +1146,14 @@ def init_library():
     handle.whisper_load_model.restype = ctypes.c_bool
     handle.whisper_generate.argtypes = [whisper_generation_inputs]
     handle.whisper_generate.restype = whisper_generation_outputs
+    handle.whisper_is_speech_model_loaded.argtypes = []
+    handle.whisper_is_speech_model_loaded.restype = ctypes.c_bool
     handle.tts_load_model.argtypes = [tts_load_model_inputs]
     handle.tts_load_model.restype = ctypes.c_bool
     handle.tts_generate.argtypes = [tts_generation_inputs]
     handle.tts_generate.restype = tts_generation_outputs
+    handle.tts_requires_reference_text.argtypes = [tts_generation_inputs]
+    handle.tts_requires_reference_text.restype = ctypes.c_bool
     handle.embeddings_load_model.argtypes = [embeddings_load_model_inputs]
     handle.embeddings_load_model.restype = ctypes.c_bool
     handle.embeddings_generate.argtypes = [embeddings_generation_inputs]
@@ -1101,13 +1162,28 @@ def init_library():
     handle.music_load_model.restype = ctypes.c_bool
     handle.music_generate.argtypes = [music_generation_inputs]
     handle.music_generate.restype = music_generation_outputs
+    handle.music_get_family.argtypes = []
+    handle.music_get_family.restype = ctypes.c_char_p
     handle.last_logprobs.restype = last_logprobs_outputs
     handle.detokenize.argtypes = [detokenize_inputs]
     handle.detokenize.restype = ctypes.c_char_p
-    handle.launch_rpc_server.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    handle.launch_rpc_server.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p]
     handle.launch_rpc_server.restype = ctypes.c_bool
     handle.set_environment_variable.restype = ctypes.c_int
     handle.set_environment_variable.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+
+def prepare_rpc_cache_dir(cache_dir):
+    if not cache_dir:
+        return ""
+    cache_dir = os.path.abspath(cache_dir)
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError as e:
+        print(f"Could not create RPC cache directory {cache_dir}: {e}. RPC cache disabled.")
+        return ""
+    print(f"RPC tensor cache directory: {cache_dir}")
+    print("Warning: RPC tensor cache is enabled. Cached tensors are never deleted, so this\ndirectory grows by roughly the offloaded size of each new model clients load.\nAny client that connects can write to the cache and could poison it for other\nclients, so only enable it if you trust every client that can reach this server.")
+    return cache_dir
 
 def set_backend_props(inputs):
     # we must force an explicit tensor split
@@ -1151,6 +1227,11 @@ def set_backend_props(inputs):
             vulkangpus = ','.join([str(g) for g in args.usevulkan])
             handle.set_environment_variable("GGML_VK_VISIBLE_DEVICES".encode("UTF-8"),vulkangpus.encode("UTF-8"))
 
+    # Test high-priority Vulkan allocations on all supported devices. This is
+    # consumed when the Vulkan device is initialized during model loading.
+    if args.usevulkan is not None:
+        handle.set_environment_variable(b"GGML_VK_ENABLE_MEMORY_PRIORITY", b"1")
+
     # set universal flags
     inputs.devices_override = (args.device if args.device else "").encode("UTF-8")
     inputs.quiet = args.quiet
@@ -1191,6 +1272,45 @@ def tryparsefloat(value,fallback):
         return parsed if math.isfinite(parsed) else fallback
     except (TypeError, ValueError, OverflowError):
         return fallback
+
+def write_json_atomic(path, obj): #write atomically when possible, with an in-place fallback for compatibility
+    path = os.path.realpath(path) #replace the real file, not a symlink pointing at it
+    tmp = path + ".tmp"
+    atomic_error = None
+    try:
+        f = open(tmp, 'w', encoding='utf-8')
+    except OSError as e: #cannot create a file next to the target, e.g. a read-only directory
+        f = None
+        atomic_error = e
+    if f:
+        try:
+            with f:
+                json.dump(obj, f)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                shutil.copymode(path, tmp)
+            except OSError:
+                pass
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError as e: #windows: the target can be briefly held open by antivirus or sync tools
+                    atomic_error = e
+                    if attempt < 4:
+                        time.sleep(0.1)
+                except OSError as e: #the target cannot be replaced, e.g. a bind-mounted single file
+                    atomic_error = e
+                    break
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError: #already swapped in, or locked by another program on windows. the windows case is untested, we have no windows machine
+                pass
+    print(f"Could not swap in '{path}' atomically ({atomic_error}), writing it in place instead.")
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(obj, f)
 
 def replace_last_in_string(text: str, match: str, replacement: str) -> str:
     if match == "":
@@ -1372,10 +1492,10 @@ def old_cpu_check(): #return -1 for pass, 0 if has avx2, 1 if has avx, 2 if has 
         return -1 #cannot determine
 
 def has_valid_model():
-    return args.model_param or args.sdmodel or args.whispermodel or args.ttsmodel or args.embeddingsmodel or args.musicdiffusion or args.musicllm or args.mcpfile or args.nomodel or args.rpcmode=="host"
+    return args.model_param or args.sdmodel or args.transcribemodel or args.ttsmodel or args.embeddingsmodel or args.musicdiffusion or args.musicllm or args.mcpfile or args.nomodel or args.rpcmode=="host"
 
 def unpack_to_dir(destpath = ""):
-    srcpath = os.path.abspath(os.path.dirname(__file__))
+    srcpath = getdirpath()
     cliunpack = False if destpath == "" else True
     print("Attempt to unpack KoboldCpp into directory...")
 
@@ -1506,7 +1626,7 @@ def string_contains_or_overlaps_sequence_substring(inputstr, sequences):
             continue
         if s.strip() in inputstr.strip() or inputstr.strip() in s.strip():
             return True
-        if string_has_overlap(inputstr, s, 10):
+        if string_has_overlap(inputstr, s, (len(s) - 1)):
             return True
     return False
 
@@ -1553,6 +1673,14 @@ def convert_json_to_gbnf(json_obj):
         print(f"JSON to GBNF failed: {e}")
         return ""
 
+def get_ollama_capabilities():
+    # capabilities reported by the Ollama-compatible /api/show endpoint.
+    # /api/chat supports tool calling, and images are accepted when a vision projector is available.
+    caps = ["completion", "tools"]
+    if has_vision_support or (autoswapmode and mmprojName is not None):
+        caps.append("vision")
+    return caps
+
 def get_capabilities():
     global savedata_obj, has_multiplayer, KcppVersion, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, has_audio_support, has_vision_support, mcp_connections
     global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
@@ -1568,10 +1696,15 @@ def get_capabilities():
     audioSupport = (has_audio_support) #todo: not always correct
     has_guidance = True if args.enableguidance else False
     has_jinja = True if args.jinja else False
-    has_mcp = True if (args.mcpfile and mcp_connections and len(mcp_connections) > 0) else False
+    has_mcp = bool(args.websearch or (args.mcpfile and mcp_connections))
     admin_type = (2 if args.admin and args.admindir and args.adminpassword else (1 if args.admin and args.admindir else 0))
     has_router = True if args.routermode else False
-    return {"result":"KoboldCpp", "version":KcppVersion, "protected":has_password, "llm":has_llm, "txt2img":has_txt2img,"vision":visionSupport,"audio":audioSupport,"transcribe":has_whisper,"multiplayer":has_multiplayer,"websearch":has_search,"tts":has_tts, "embeddings":has_embeddings, "music":has_music, "musicllm":bool(musicllmmodelpath), "savedata":(savedata_obj is not None), "admin": admin_type, "router":has_router, "guidance": has_guidance, "jinja": has_jinja, "mcp":has_mcp, "parallelrequests":args.parallelrequests, "defaults_modified":bool(args.gendefaults)}
+    musicfamily_raw = handle.music_get_family()
+    musicfamily = musicfamily_raw.decode("UTF-8", "ignore") if musicfamily_raw else "none"
+    musicllm = bool(musicllmmodelpath)
+    if autoswapmode and autoswap_music:
+        musicllm = autoswap_music['llm']
+    return {"result":"KoboldCpp", "version":KcppVersion, "protected":has_password, "llm":has_llm, "txt2img":has_txt2img,"vision":visionSupport,"audio":audioSupport,"transcribe":has_whisper,"multiplayer":has_multiplayer,"websearch":has_search,"tts":has_tts, "embeddings":has_embeddings, "music":has_music, "musicllm":musicllm, "musicfamily":musicfamily, "savedata":(savedata_obj is not None), "admin": admin_type, "router":has_router, "guidance": has_guidance, "jinja": has_jinja, "mcp":has_mcp, "parallelrequests":args.parallelrequests, "defaults_modified":bool(args.gendefaults)}
 
 
 def scan_directory(dirpath, valid_exts, depth):
@@ -1806,7 +1939,7 @@ def read_gguf_metadata(file_path):
     except Exception:
         return None
 
-def extract_modelfile_params(filepath,sdfilepath,whisperfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath):
+def extract_modelfile_params(filepath,sdfilepath,whisperfilepath,alignerfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath,musicvaepath):
     global modelfile_extracted_meta
     modelfile_extracted_meta = None
     sdfsize = 0
@@ -1817,10 +1950,13 @@ def extract_modelfile_params(filepath,sdfilepath,whisperfilepath,mmprojfilepath,
     embdmodelsize = 0
     musicllmsize = 0
     musicditsize = 0
+    musicvaesize = 0
     if sdfilepath and os.path.exists(sdfilepath):
         sdfsize = os.path.getsize(sdfilepath)
     if whisperfilepath and os.path.exists(whisperfilepath):
         whisperfsize = os.path.getsize(whisperfilepath)
+    if alignerfilepath and os.path.exists(alignerfilepath):
+        whisperfsize += os.path.getsize(alignerfilepath)
     if mmprojfilepath and os.path.exists(mmprojfilepath):
         mmprojsize = os.path.getsize(mmprojfilepath)
     if draftmodelpath and os.path.exists(draftmodelpath):
@@ -1833,12 +1969,14 @@ def extract_modelfile_params(filepath,sdfilepath,whisperfilepath,mmprojfilepath,
         musicllmsize = os.path.getsize(musicllmpath)
     if musicditpath and os.path.exists(musicditpath):
         musicditsize = os.path.getsize(musicditpath)
+    if musicvaepath and os.path.exists(musicvaepath):
+        musicvaesize = os.path.getsize(musicvaepath)
     if filepath and os.path.exists(filepath):
         try:
             fsize = os.path.getsize(filepath)
             if fsize>10000000: #dont bother with models < 10mb as they are probably bad
                 ggufmeta = read_gguf_metadata(filepath)
-                modelfile_extracted_meta = [filepath,ggufmeta,fsize,sdfsize,whisperfsize,mmprojsize,draftmodelsize,ttsmodelsize,embdmodelsize,musicllmsize,musicditsize] #extract done. note that meta may be null
+                modelfile_extracted_meta = [filepath,ggufmeta,fsize,sdfsize,whisperfsize,mmprojsize,draftmodelsize,ttsmodelsize,embdmodelsize,musicllmsize,musicditsize,musicvaesize] #extract done. note that meta may be null
         except Exception:
             modelfile_extracted_meta = None
 
@@ -1875,6 +2013,7 @@ def autoset_gpu_layers(ctxsize, sdquanted, bbs, musiclowvram): #shitty algo to d
             unsubmitted_overhead = 0 #this overhead is used to calculate for local estimate but not sent to backend
             musicoh1 = 0
             musicoh2 = 0
+            musicoh3 = 0
             if modelfile_extracted_meta[3] > 1024*1024*1024*5: #sdxl tax
                 calulated_gpu_overhead += 1024*1024*1024*(9 - sdquanted * 1.5) # 9, 7.5, 6
             elif modelfile_extracted_meta[3] > 1024*1024*512: #normal sd tax
@@ -1893,13 +2032,15 @@ def autoset_gpu_layers(ctxsize, sdquanted, bbs, musiclowvram): #shitty algo to d
             if modelfile_extracted_meta[8] > 1024*1024*10: #embeddings model tax
                 calulated_gpu_overhead += max(350*1024*1024, modelfile_extracted_meta[8] * 1.5)
             if modelfile_extracted_meta[9] > 1024*1024*10: #music llm tax
-                musicoh1 = modelfile_extracted_meta[9] * 1.05
+                musicoh1 = modelfile_extracted_meta[9] * 1.1 + (400*1024*1024)
             if modelfile_extracted_meta[10] > 1024*1024*10: #music dit tax
-                musicoh2 = modelfile_extracted_meta[10] * 1.05 + (600*1024*1024)
+                musicoh2 = modelfile_extracted_meta[10] * 1.1 + (400*1024*1024)
+            if modelfile_extracted_meta[11] > 1024*1024*10: #music vae tax
+                musicoh3 = modelfile_extracted_meta[11] * 1.1
             if musiclowvram:
-                calulated_gpu_overhead += max(musicoh1,musicoh2)
+                calulated_gpu_overhead += max(musicoh1,musicoh2,musicoh3)
             else:
-                calulated_gpu_overhead += musicoh1 + musicoh2
+                calulated_gpu_overhead += musicoh1 + musicoh2 + musicoh3
 
             mem -= calulated_gpu_overhead
             mem -= unsubmitted_overhead
@@ -2109,11 +2250,21 @@ def auto_set_backend_cli():
 
 def load_model(model_filename):
     global args, calulated_gpu_overhead, savestate_limit
+    # Config files bypass argparse's choices/type checks.
+    if args.lazy_mode not in ("auto", "on", "off"):
+        raise ValueError("--lazy-mode must be auto, on or off")
+    if type(args.moe_cache_mib) is not int or not 0 <= args.moe_cache_mib <= 2147483647:
+        raise ValueError("--moe-cache-mib must be an integer between 0 and 2147483647")
+    if type(args.paralleltotalcontext) is not int or not 0 <= args.paralleltotalcontext <= 2147483647:
+        raise ValueError("--paralleltotalcontext must be an integer between 0 and 2147483647")
     inputs = load_model_inputs()
+    inputs.lazy_mode = {"off": 0, "auto": 1, "on": 2}[args.lazy_mode]
+    inputs.moe_cache_mib = args.moe_cache_mib
     inputs.model_filename = model_filename.encode("UTF-8")
     inputs.max_context_length = maxctx #initial value to use for ctx, can be overwritten
     inputs.threads = args.threads
     inputs.low_vram = True if args.lowvram else False
+    inputs.no_op_offload = args.no_op_offload
     inputs.use_mmq = False if args.nommq else True
     inputs.splitmode = splitmode_choices_to_int(args.splitmode) #layer=1, row=2, tensor=3
     inputs.blasthreads = args.blasthreads
@@ -2225,6 +2376,7 @@ def load_model(model_filename):
     savestate_limit = sclimit
     inputs.smartcacheslots = sclimit
     inputs.continuous_batching_slots = args.parallelrequests if (args.parallelrequests>1) else 0
+    inputs.parallel_total_context = args.paralleltotalcontext if (args.parallelrequests>1) else 0
     inputs.rpc_mode = (2 if args.rpcmode=="host" else (1 if args.rpcmode=="connect" else 0))
     inputs.rpc_targets = (args.rpctargets if args.rpcmode=="connect" else "").encode("UTF-8")
 
@@ -2369,7 +2521,8 @@ def generate(genparams, stream_flag=False):
     if args.genlimit > 0 and max_length > args.genlimit:
         max_length = args.genlimit
     if max_length >= (max_context_length-min_remain_softlimit):
-        print(f"\n!!! ====== !!!\nWarning: You are trying to generate text with max_length ({max_length}) near or exceeding max_context_length limit ({max_context_length}).\nMost of the context will be removed, and your outputs will not be very coherent.\nConsider launching with increased --contextsize to avoid issues.\n!!! ====== !!!")
+        if not args.quiet:
+            print(f"\n!!! ====== !!!\nWarning: You are trying to generate text with max_length ({max_length}) near or exceeding max_context_length limit ({max_context_length}).\nMost of the context will be removed, and your outputs will not be very coherent.\nConsider launching with increased --contextsize to avoid issues.\n!!! ====== !!!")
         if max_length >= (max_context_length-min_remain_hardlimit):
             max_length = max_context_length-min_remain_hardlimit
 
@@ -2532,12 +2685,14 @@ def generate(genparams, stream_flag=False):
             genparams.pop('_batch_request_id', None)
             genparams.pop('_batch_expected', None)
             genparams.pop('_batch_fallback', None)
+        stopseq_hit = None
         if trimstop:
             for trim_str in stop_sequence:
                 sindex = outstr.find(trim_str)
                 if sindex != -1 and trim_str!="":
                     outstr = outstr[:sindex]
-        return {"text":outstr,"status":ret.status,"stopreason":ret.stopreason,"prompt_tokens":ret.prompt_tokens, "completion_tokens": ret.completion_tokens}
+                    stopseq_hit = trim_str
+        return {"text":outstr,"status":ret.status,"stopreason":ret.stopreason,"stopseq_hit":stopseq_hit,"prompt_tokens":ret.prompt_tokens, "completion_tokens": ret.completion_tokens}
 
 def continuous_batching_python_eligible(genparams, api_format):
     if not args.parallelrequests or args.parallelrequests <= 1 or api_format <= 0:
@@ -2613,16 +2768,18 @@ def sd_sdapi_samplers():
 
 def sd_build_custom_sigmas():
     """Build the canonical custom sigma lists from the gendefaults field
-    `custom_sigmas` (a map of scheduler name -> list of sigma values).
+    `custom_sigma_aliases` (a map of scheduler name -> list of sigma values).
     Returns a dict mapping lowercase name -> list of float sigmas.
     Entries that are short/invalid, collide with a built-in scheduler, or
     duplicate an earlier entry (case-insensitively) are ignored."""
     global cached_sd_info, args
     result = {}
     gend = gendefaults_parse_meta_field(args.gendefaults or '')
-    custom = gend.get('custom_sigmas', {})
+    # legacy: the field used to be named 'custom_sigmas', which collides with the
+    # flat sigma list accepted on the API; a dict under that name is the alias map
+    custom = gend.get('custom_sigma_aliases', gend.get('custom_sigmas', {}))
     if not isinstance(custom, dict):
-        print("Warning: gendefaults custom_sigmas is not a dictionary, ignoring")
+        print("Warning: gendefaults custom_sigma_aliases is not a dictionary, ignoring")
         return result
     builtin = {str(s).lower() for s in cached_sd_info.get('available_schedulers', [])}
     for name, values in custom.items():
@@ -2663,6 +2820,15 @@ def sd_convdirect_option(value):
     elif value in ['enabled', 'enable', 'on', 'full']:
         return 'full'
     raise argparse.ArgumentTypeError(f"Invalid sdconvdirect option \"{value}\". Must be one of {sd_convdirect_choices}.")
+
+def sd_convdirect_mode(value):
+    '''maps the sdconvdirect option to the stable-diffusion.cpp conv_direct_mode syntax'''
+    value = sd_convdirect_option(value)
+    if value == 'full':
+        return 'on'
+    if value == 'vaeonly':
+        return 'off,vae=on'
+    return 'off'
 
 sd_quant_choices = ['off','q8','q4']
 
@@ -2718,13 +2884,8 @@ def sd_get_device_override(deviceid, module=''):
         result = device_name
     return result
 
-def sd_load_model(model_filename,vae_filename,llm_filename,clip1_filename,clip2_filename,photomaker_filename,upscaler_filename,audio_vae_filename):
-    global args, cached_sd_info, cached_sd_custom_sigmas
-    inputs = sd_load_model_inputs()
-    inputs = set_backend_props(inputs)
-    cached_sd_info = sd_get_info()
-    cached_sd_custom_sigmas = sd_build_custom_sigmas()
-    inputs.model_filename = model_filename.encode("UTF-8")
+def sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filename,clip2_filename,photomaker_filename,upscaler_filename,audio_vae_filename):
+    '''builds the sd_load_model JSON payload'''
     thds = args.threads
 
     if args.sdthreads and args.sdthreads > 0:
@@ -2732,46 +2893,60 @@ def sd_load_model(model_filename,vae_filename,llm_filename,clip1_filename,clip2_
         if sdt > 0:
             thds = sdt
 
-    inputs.threads = thds
-    inputs.quant = args.sdquant
-    inputs.flash_attention = args.sdflashattention
-    inputs.params_backend = b'CPU' if args.sdoffloadcpu else b''
-    inputs.use_mmap = args.usemmap
     backends = [
         sd_get_device_override(sd_resolve_device(args.sdmaingpu, 'main')),
         sd_get_device_override(sd_resolve_device(args.sdclipdevice, default_sdclipdevice), 'CLIP'),
         sd_get_device_override(sd_resolve_device(args.sdvaedevice, default_sdvaedevice), 'VAE'),
     ]
-    inputs.backend = ','.join([b for b in backends if b]).encode("UTF-8")
-    sdconvdirect = sd_convdirect_option(args.sdconvdirect)
-    inputs.diffusion_conv_direct = sdconvdirect == 'full'
-    inputs.vae_conv_direct = sdconvdirect in ['vaeonly', 'full']
-    inputs.taesd = True if args.sdvaeauto else False
-    inputs.tiled_vae_threshold = args.sdtiledvae
-    inputs.vae_filename = vae_filename.encode("UTF-8")
-    inputs.audio_vae_filename = audio_vae_filename.encode("UTF-8")
-    inputs.llm_filename = llm_filename.encode("UTF-8")
-    inputs.clip1_filename = clip1_filename.encode("UTF-8")
-    inputs.clip2_filename = clip2_filename.encode("UTF-8")
-    inputs.photomaker_filename = photomaker_filename.encode("UTF-8")
-    inputs.upscaler_filename = upscaler_filename.encode("UTF-8")
-    inputs.max_vram = str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else '').encode('UTF-8')
-    inputs.auto_fit = False
 
     lora_filenames, lora_multipliers = prepare_initial_lora_multipliers()
-    inputs.lora_len = len(lora_filenames)
-    inputs.lora_filenames = (ctypes.c_char_p * inputs.lora_len)(*lora_filenames)
-    inputs.lora_multipliers = (ctypes.c_float * inputs.lora_len)(*lora_multipliers)
+    loras = [
+        {"path": path.decode("UTF-8"), "multiplier": multiplier}
+        for path, multiplier in zip(lora_filenames, lora_multipliers)
+    ]
+
     # auto if no zero-weight lora, dynamic otherwise
     lora_apply_mode = 0 # auto
     if imglora_bypath:
         lora_dynamic = 1 << 3 # accept changes at runtime
         lora_cache   = 1 << 4 if imglora_cached else 0 # cache the preloaded LoRAs
         lora_apply_mode = lora_dynamic | lora_cache
-    inputs.lora_apply_mode = lora_apply_mode
 
-    inputs.img_hard_limit = args.sdclamped
-    inputs.img_soft_limit = args.sdclampedsoft
+    # None/"" means default value
+    return {
+        "model_filename": model_filename,
+        "executable_path": getdirpath()+"/",
+        "threads": thds,
+        "quant": args.sdquant,
+        "flash_attention": bool(args.sdflashattention),
+        "params_backend": 'CPU' if args.sdoffloadcpu else '',
+        "use_mmap": bool(args.usemmap),
+        "backend": ','.join([b for b in backends if b]),
+        "conv_direct_mode": sd_convdirect_mode(args.sdconvdirect),
+        "taesd": bool(args.sdvaeauto),
+        "tiled_vae_threshold": args.sdtiledvae,
+        "vae_filename": vae_filename,
+        "audio_vae_filename": audio_vae_filename,
+        "llm_filename": llm_filename,
+        "clip1_filename": clip1_filename,
+        "clip2_filename": clip2_filename,
+        "photomaker_filename": photomaker_filename,
+        "upscaler_filename": upscaler_filename,
+        "max_vram": str((args.sdvramlimit/1024.0) if args.sdvramlimit > 0 else ''),
+        "auto_fit": False,
+        "img_hard_limit": args.sdclamped,
+        "img_soft_limit": args.sdclampedsoft,
+        "lora_apply_mode": lora_apply_mode,
+        "loras": loras,
+    }
+
+def sd_load_model(model_filename,vae_filename,llm_filename,clip1_filename,clip2_filename,photomaker_filename,upscaler_filename,audio_vae_filename):
+    global cached_sd_info, cached_sd_custom_sigmas
+    inputs = sd_load_model_inputs()
+    inputs = set_backend_props(inputs)
+    cached_sd_info = sd_get_info()
+    cached_sd_custom_sigmas = sd_build_custom_sigmas()
+    inputs.params_json = json.dumps(sd_build_load_payload(model_filename,vae_filename,llm_filename,clip1_filename,clip2_filename,photomaker_filename,upscaler_filename,audio_vae_filename)).encode("UTF-8")
     ret = handle.sd_load_model(inputs)
     return ret
 
@@ -2925,11 +3100,14 @@ def gendefaults_parse_meta_field(value):
     return result
 
 def sd_upscale(genparams):
-    init_images = genparams.get("image", "")
+    payload = {}
+    image = genparams.get("image", "")
+    if isinstance(image, str) and image:
+        payload["init_images"] = image
+    payload["upscaling_resize"] = tryparseint(genparams.get("upscaling_resize", 2),2) # how many times to upscale
     inputs = sd_upscale_inputs()
-    inputs.init_images = init_images.encode("UTF-8")
-    inputs.upscaling_resize = tryparseint(genparams.get("upscaling_resize", 2),2) # how many times to upscale
-    ret = handle.sd_upscale(inputs)
+    inputs.params_json = json.dumps(payload).encode("UTF-8")
+    ret = handle.sd_upscale_image(inputs)
     data_main = ""
     if ret.status==1:
         data_main = ret.data.decode("UTF-8","ignore")
@@ -3042,16 +3220,100 @@ def lora_map_name_to_path(request_list):
             result.append(out)
     return result
 
-def sd_generate(genparams):
-    global maxctx, args, currentusergenkey, totalgens, pendingabortkey, chatcompl_adapter, cached_sd_custom_sigmas
+def sdcpp_native_to_genparams(request):
+    """Flatten the native sd.cpp image schema into KoboldCpp's image schema."""
+    if not isinstance(request, dict):
+        raise ValueError("request body must be a JSON object")
+    sample = request.get('sample_params') or {}
+    sample = sample if isinstance(sample, dict) else {}
+    guidance = sample.get('guidance') or {}
+    guidance = guidance if isinstance(guidance, dict) else {}
+    ref_image_args = request.get('ref_image_args') or ''
+    if request.get('increase_ref_index'):
+        ref_image_args = ','.join(x for x in (ref_image_args, 'ref_index_mode=increase') if x)
+    return {
+        'prompt': str(request.get('prompt') or ''),
+        'negative_prompt': str(request.get('negative_prompt') or ''),
+        'clip_skip': request.get('clip_skip', -1),
+        'width': request.get('width', 512),
+        'height': request.get('height', 512),
+        'denoising_strength': request.get('strength', 0.75),
+        'seed': request.get('seed', -1),
+        'init_images': [request['init_image']] if request.get('init_image') else [],
+        'mask': request.get('mask_image') or '',
+        'extra_images': request.get('ref_images') or [],
+        'lora': request.get('lora') or [],
+        'ref_image_args': ref_image_args,
+        'sampler_name': sample.get('sample_method', 'default'),
+        'scheduler': sample.get('scheduler', 'default'),
+        'steps': sample.get('sample_steps', 20),
+        'eta': sample.get('eta'),
+        'shifted_timestep': sample.get('shifted_timestep'),
+        'flow_shift': sample.get('flow_shift'),
+        'custom_sigmas': sample.get('custom_sigmas') or [],
+        'extra_sample_args': sample.get('extra_sample_args', ''),
+        'cfg_scale': guidance.get('txt_cfg', 5),
+        'distilled_guidance': guidance.get('distilled_guidance'),
+        'cache_mode': request.get('cache_mode', ''),
+        'cache_options': request.get('cache_option', ''),
+    }
 
-    job_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+def sdcpp_capabilities():
+    loaded = not (friendlysdmodelname == "inactive" or fullsdmodelpath == "")
+    if autoswapmode and imageName is not None:
+        loaded = True
+    max_side = tryparseint(getattr(args, 'sdclamped', 0), 0) if args is not None else 0
+    max_side = max_side if max_side > 0 else 8192
+    defaults = {'width': 512, 'height': 512, 'strength': 0.75, 'seed': -1,
+                'sample_params': {'sample_method': 'default', 'scheduler': 'default',
+                                  'sample_steps': 20, 'guidance': {'txt_cfg': 5}}}
+    features = {'init_image': True, 'mask_image': True, 'ref_images': True,
+                'lora': bool(imglora_bypath), 'cache': True,
+                'cancel_generating': True, 'preview': True}
+    model_name = imageName if autoswapmode and imageName is not None else friendlysdmodelname
+    model_name = os.path.basename(model_name) if model_name else ''
+    return {
+        'model': {'name': model_name, 'stem': model_name, 'path': ''} if loaded else {},
+        'runtime': sdcpp_model_status(),
+        'current_mode': 'img_gen',
+        'supported_modes': ['img_gen'] if loaded else [],
+        'defaults': defaults,
+        'output_formats': ['png'],
+        'features': features,
+        'defaults_by_mode': {'img_gen': defaults},
+        'output_formats_by_mode': {'img_gen': ['png']},
+        'features_by_mode': {'img_gen': features},
+        'samplers': list(cached_sd_info.get('available_samplers', [])),
+        'schedulers': list(cached_sd_info.get('available_schedulers', [])) + list(cached_sd_custom_sigmas.keys()),
+        'loras': [dict(item, display_path=item['path']) for item in mk_sdapi_lora_list(imglora_bypath)],
+        'upscalers': [],
+        'upscale': False,
+        'preview_modes': ['none', 'proj'],
+        'limits': {
+            'min_width': 64, 'max_width': max_side,
+            'min_height': 64, 'max_height': max_side,
+            'max_batch_count': 1, 'max_queue_size': 0,
+            'max_upscale_width': 0, 'max_upscale_height': 0,
+        },
+    }
 
+def sdcpp_model_status():
+    loaded = not (friendlysdmodelname == 'inactive' or fullsdmodelpath == '')
+    loaded = loaded or bool(autoswapmode and imageName is not None)
+    return {
+        'state': 'ready' if loaded else 'empty', 'recipe': None,
+        'models': {'model': 'koboldcpp-current'} if loaded else {},
+        'error': None, 'origin': 'command_line', 'revision': 1,
+        'load_elapsed_seconds': 0 if loaded else None,
+    }
+
+def sd_build_gen_payload(genparams):
+    '''builds the sd_generate JSON payload'''
     forced_negprompt = genparams.get("add_sd_negative_prompt", "")
     forced_posprompt = genparams.get("add_sd_prompt", "")
     forced_steplimit = tryparseint(genparams.get("add_sd_step_limit",80),80)
     forced_maxcfg = tryparsefloat(genparams.get("add_sd_cfg_limit",25),25)
-    allow_remove_limits = tryparseint(genparams.get("remove_limits",0),0)
+    remove_limits = tryparseint(genparams.get("remove_limits",0),0)
 
     prompt = genparams.get("prompt", "high quality")
     negative_prompt = genparams.get("negative_prompt", "")
@@ -3067,7 +3329,7 @@ def sd_generate(genparams):
     mask = strip_base64_prefix(genparams.get("mask", ""))
     video_start_frame = strip_base64_prefix(genparams.get("video_start_frame", ""))
     video_end_frame = strip_base64_prefix(genparams.get("video_end_frame", ""))
-    flip_mask = genparams.get("inpainting_mask_invert", 0)
+    flip_mask = tryparseint(genparams.get("inpainting_mask_invert", 0), 0)
     denoising_strength = tryparsefloat(genparams.get("denoising_strength", 0.6),0.6)
     cfg_scale = tryparsefloat(genparams.get("cfg_scale", 5),5)
     distilled_guidance = tryparsefloat(genparams.get("distilled_guidance", None), None)
@@ -3082,17 +3344,20 @@ def sd_generate(genparams):
     seed = tryparseint(genparams.get("seed", -1),-1)
     if seed < 0:
         seed = random.randint(100000, 999999)
+    seed = ((seed + 2**31) % 2**32) - 2**31
     sample_method = (genparams.get("sampler_name") or "default")
     scheduler = (genparams.get("scheduler") or "default").lower()
-    custom_sigmas = cached_sd_custom_sigmas.get(scheduler)
+    custom_sigmas = genparams.get("custom_sigmas") or cached_sd_custom_sigmas.get(scheduler)
     extra_sample_args = str(genparams.get("extra_sample_args") or "")
     ref_image_args = str(genparams.get("ref_image_args") or "").strip()
-    clip_skip = tryparseint(genparams.get("clip_skip", -1),-1)
+    clip_skip = tryparseint(genparams.get("clip_skip", None), None)
+    if clip_skip is not None and clip_skip <= 0:
+        clip_skip = None # 0/-1 mean "not set": omit the key
     eta = tryparsefloat(genparams.get("eta", None), None)
     vid_req_frames = tryparseint(genparams.get("frames", 1),1)
     vid_req_frames = 1 if (not vid_req_frames or vid_req_frames < 1) else vid_req_frames
     vid_fps = tryparseint(genparams.get("fps", 16),16)
-    video_output_type = genparams.get("video_output_type", 0)
+    video_output_type = tryparseint(genparams.get("video_output_type", 0), 0)
     cache_mode = str(genparams.get("cache_mode", ""))
     cache_options = str(genparams.get("cache_options", ""))
     extra_images_arr = genparams.get("extra_images", [])
@@ -3104,6 +3369,7 @@ def sd_generate(genparams):
     audio_refs_arr = [strip_base64_prefix(aud) for aud in audio_refs_arr]
 
     extra_images_arr = extra_images_arr[:extra_images_max]
+    extra_images_arr = [strip_base64_prefix(img) for img in extra_images_arr]
     lora_filenames, lora_multipliers = prepare_lora_multipliers(genparams.get("lora", []))
 
     #clean vars
@@ -3112,10 +3378,10 @@ def sd_generate(genparams):
         distilled_guidance = None # fall back to the default
     if shifted_timestep is not None and (shifted_timestep < 0 or shifted_timestep > 1000):
         shifted_timestep = None # fall back to the default
-    if flow_shift is not None and flow_shift < 0:
+    if flow_shift is not None and flow_shift <= 0: # work around sdcpp bug
         flow_shift = None # fall back to the default
     sample_steps = (1 if sample_steps < 1 else (forced_steplimit if sample_steps > forced_steplimit else sample_steps))
-    if custom_sigmas is not None:
+    if custom_sigmas:
         # custom sigmas fully determine the schedule; ignore the requested step count
         sample_steps = len(custom_sigmas) - 1
     vid_req_frames = (1 if vid_req_frames < 1 else (480 if vid_req_frames > 480 else vid_req_frames))
@@ -3128,56 +3394,61 @@ def sd_generate(genparams):
         extra_images_arr = [init_images] + extra_images_arr
         init_images = ""
 
+    sampler_cname = sd_sampler_canonical_name(sample_method)
+
+    # absent or None keys mean "use the default" in C++
+    payload = {
+        "prompt": prompt,
+        "negative_prompt": negative_prompt,
+        "init_images": init_images,
+        "mask": mask,
+        "video_start_frame": video_start_frame,
+        "video_end_frame": video_end_frame,
+        "extra_images": extra_images_arr,
+        "ref_audios": audio_refs_arr,
+        "flip_mask": bool(flip_mask),
+        "denoising_strength": (0 if denoising_strength < 0 else (1 if denoising_strength > 1 else denoising_strength)),
+        "cfg_scale": cfg_scale,
+        "distilled_guidance": distilled_guidance,
+        "shifted_timestep": shifted_timestep,
+        "flow_shift": flow_shift,
+        "sample_steps": sample_steps,
+        "width": width,
+        "height": height,
+        "seed": seed,
+        "sample_method": sampler_cname if sampler_cname != "default" else None,
+        "scheduler": scheduler if scheduler != "default" else None,
+        "eta": eta,
+        "extra_sample_args": extra_sample_args,
+        "ref_image_args": ref_image_args,
+        "clip_skip": clip_skip,
+        "vid_req_frames": vid_req_frames,
+        "vid_fps": vid_fps,
+        "video_output_type": video_output_type,
+        "remove_limits": bool(remove_limits),
+        "circular_x": bool(tryparseint(genparams.get("circular_x",0),0)) or None,
+        "circular_y": bool(tryparseint(genparams.get("circular_y",0),0)) or None,
+        "cache_mode": cache_mode,
+        "cache_options": cache_options,
+        "upscale": bool(tryparseint(genparams.get("enable_hr", 0),0)),
+        "loras": [
+            {"path": path.decode("UTF-8"), "multiplier": multiplier}
+            for path, multiplier in zip(lora_filenames, lora_multipliers)
+        ],
+        "custom_sigmas": None if not custom_sigmas else list(custom_sigmas),
+    }
+
+    return payload
+
+def sd_generate(genparams):
+    global maxctx, args, currentusergenkey, totalgens, pendingabortkey, chatcompl_adapter, cached_sd_custom_sigmas
+
+    job_timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+
+    payload = sd_build_gen_payload(genparams)
+
     inputs = sd_generation_inputs()
-    inputs.prompt = prompt.encode("UTF-8")
-    inputs.negative_prompt = negative_prompt.encode("UTF-8")
-    inputs.init_images = init_images.encode("UTF-8")
-    inputs.mask = "".encode("UTF-8") if not mask else mask.encode("UTF-8")
-    inputs.video_start_frame = "".encode("UTF-8") if not video_start_frame else video_start_frame.encode("UTF-8")
-    inputs.video_end_frame = "".encode("UTF-8") if not video_end_frame else video_end_frame.encode("UTF-8")
-    inputs.extra_images_len = len(extra_images_arr)
-    inputs.extra_images = (ctypes.c_char_p * inputs.extra_images_len)()
-    for n, estr in enumerate(extra_images_arr):
-        extra_image = strip_base64_prefix(estr)
-        inputs.extra_images[n] = extra_image.encode("UTF-8")
-    inputs.ref_audios_len = len(audio_refs_arr)
-    inputs.ref_audios = (ctypes.c_char_p * inputs.ref_audios_len)()
-    for n, aud in enumerate(audio_refs_arr):
-        inputs.ref_audios[n] = aud.encode("UTF-8")
-    inputs.flip_mask = flip_mask
-    inputs.cfg_scale = cfg_scale
-    if distilled_guidance is not None:
-        inputs.distilled_guidance = distilled_guidance
-    inputs.denoising_strength = (0 if denoising_strength < 0 else (1 if denoising_strength > 1 else denoising_strength))
-    if shifted_timestep is not None:
-        inputs.shifted_timestep = shifted_timestep
-    if flow_shift is not None:
-        inputs.flow_shift = flow_shift
-    inputs.sample_steps = sample_steps
-    inputs.width = width
-    inputs.height = height
-    inputs.seed = ((seed + 2**31) % 2**32) - 2**31
-    inputs.sample_method = sd_sampler_canonical_name(sample_method).encode("UTF-8")
-    inputs.scheduler = scheduler.encode("UTF-8")
-    inputs.custom_sigmas_count = len(custom_sigmas) if custom_sigmas is not None else 0
-    if custom_sigmas is not None:
-        inputs.custom_sigmas = (ctypes.c_float * len(custom_sigmas))(*custom_sigmas)
-    inputs.eta = -1.0 if eta is None else eta
-    inputs.extra_sample_args = extra_sample_args.encode("UTF-8")
-    inputs.clip_skip = clip_skip
-    inputs.vid_req_frames = vid_req_frames
-    inputs.vid_fps = vid_fps
-    inputs.video_output_type = video_output_type
-    inputs.remove_limits = allow_remove_limits
-    inputs.ref_image_args = ref_image_args.encode("UTF-8")
-    inputs.circular_x = tryparseint(genparams.get("circular_x",0),0)
-    inputs.circular_y = tryparseint(genparams.get("circular_y",0),0)
-    inputs.cache_mode = cache_mode.encode("UTF-8")
-    inputs.cache_options = cache_options.encode("UTF-8")
-    inputs.upscale = (True if tryparseint(genparams.get("enable_hr", 0),0) else False)
-    inputs.lora_len = len(lora_filenames)
-    inputs.lora_filenames = (ctypes.c_char_p * inputs.lora_len)(*lora_filenames)
-    inputs.lora_multipliers = (ctypes.c_float * inputs.lora_len)(*lora_multipliers)
+    inputs.params_json = json.dumps(payload).encode("UTF-8")
 
     ret = handle.sd_generate(inputs)
     data_main = ""
@@ -3204,6 +3475,35 @@ def sd_get_ongoing_generation_info():
     else:
         print("An error occurred while getting sd ongoing generation info")
     return {}
+
+def sdcpp_get_job(job_id):
+    with image_recovery_lock:
+        current = copy.deepcopy(sdcpp_current_job) if sdcpp_current_job else None
+        last = copy.deepcopy(sdcpp_last_job) if sdcpp_last_job else None
+    if current and current['id'] == job_id:
+        handle.sd_request_ongoing_generation_preview()
+        info = sd_get_ongoing_generation_info()
+        step, steps = info.get('step', 0), info.get('steps', 0)
+        elapsed = int(info.get('elapsed_time', 0) * 1000)
+        current['progress'] = {
+            'stage': {'conditioning': 'conditioning', 'diffusing': 'sampling',
+                      'decoding': 'vae_decode'}.get(info.get('status'), 'preparing'),
+            'detail': '', 'pass': 0, 'completed': step, 'total': steps,
+            'unit': 'steps', 'stage_elapsed_ms': elapsed, 'elapsed_ms': elapsed,
+        }
+        current['preview'] = ({'pass': 1, 'step': step, 'total_steps': steps,
+                               'b64_json': info['preview']} if info.get('preview') else None)
+        return current
+    return last if last and last['id'] == job_id else None
+
+def sdcpp_cancel_job(job_id):
+    with image_recovery_lock:
+        if not sdcpp_current_job or sdcpp_current_job['id'] != job_id:
+            return None
+        sdcpp_current_job['cancel_requested'] = True
+        job = copy.deepcopy(sdcpp_current_job)
+    handle.sd_abort_generation()
+    return job
 
 def parse_query_bool(parsed_dict, key, default=False):
     value = parsed_dict.get(key, [default])
@@ -3308,15 +3608,21 @@ def a1111_progress_response(preview=False):
         preview and status.get('preview') or None)
     return result
 
-def whisper_load_model(model_filename):
+def whisper_load_model(model_filename, aligner_filename=""):
     global args
     inputs = whisper_load_model_inputs()
     inputs.model_filename = model_filename.encode("UTF-8")
+    inputs.aligner_filename = aligner_filename.encode("UTF-8") if aligner_filename else b""
     inputs = set_backend_props(inputs)
     ret = handle.whisper_load_model(inputs)
     return ret
 
-def whisper_generate(genparams):
+def transcription_requests_timestamps(genparams):
+    value = genparams.get("return_timestamps", False)
+    explicit = value is True or (isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on"))
+    return explicit or bool(str(genparams.get("transcript", "") or "").strip())
+
+def whisper_generate_result(genparams):
     global args
     prompt = genparams.get("prompt", "")
     audio_data = genparams.get("audio_data", "")
@@ -3326,14 +3632,38 @@ def whisper_generate(genparams):
     inputs.prompt = prompt.encode("UTF-8")
     inputs.audio_data = audio_data.encode("UTF-8")
     lc = genparams.get("langcode", genparams.get("language", "auto"))
-    lc = lc.strip().lower() if (lc and lc.strip().lower()!="") else "auto"
+    lc = lc.strip() if (lc and lc.strip()) else "auto"
     inputs.langcode = lc.encode("UTF-8")
     inputs.suppress_non_speech = genparams.get("suppress_non_speech", False)
+    audiocpp_options = {}
+    for key in ("max_tokens", "audio_chunk_mode", "audio_chunk_duration_sec",
+                "keep_tags", "enable_itn", "target_language", "punc",
+                "preserve_punctuation", "return_timestamps",
+                "clamp_timestamps_to_audio", "text_normalization",
+                "star_frequency", "merge_threshold_sec"):
+        if key in genparams and genparams[key] is not None:
+            audiocpp_options[key] = genparams[key]
+    supplied_transcript = str(genparams.get("transcript", "") or "").strip()
+    if supplied_transcript:
+        audiocpp_options["alignment_transcript"] = supplied_transcript
+    if transcription_requests_timestamps(genparams):
+        audiocpp_options["return_timestamps"] = True
+        audiocpp_options.setdefault("clamp_timestamps_to_audio", True)
+        audiocpp_options.setdefault("preserve_punctuation", True)
+    inputs.audiocpp_extra_params_json = json.dumps(audiocpp_options).encode("UTF-8")
     ret = handle.whisper_generate(inputs)
-    outstr = ""
+    result = {"status": ret.status, "text": ""}
     if ret.status==1:
-        outstr = ret.data.decode("UTF-8","ignore")
-    return outstr
+        result["text"] = ret.data.decode("UTF-8","ignore")
+    if ret.metadata_json:
+        try:
+            result.update(json.loads(ret.metadata_json.decode("UTF-8", "ignore")))
+        except (ValueError, TypeError):
+            pass
+    return result
+
+def whisper_generate(genparams):
+    return whisper_generate_result(genparams).get("text", "")
 
 def tts_load_model(ttc_model_filename,cts_model_filename):
     global args
@@ -3348,7 +3678,7 @@ def tts_load_model(ttc_model_filename,cts_model_filename):
         if ttst > 0:
             thds = ttst
     inputs.threads = thds
-    inputs.ttsmaxlen = args.ttsmaxlen if args.ttsmaxlen < 4096 else 4096
+    inputs.ttsmaxlen = args.ttsmaxlen
     inputs = set_backend_props(inputs)
     ret = handle.tts_load_model(inputs)
     return ret
@@ -3384,7 +3714,7 @@ def tts_extract_instruction(x):
     return x, ""
 
 def tts_generate(genparams):
-    global args, voicebank, voicelist
+    global args, voicebank, voice_transcript_cache, voicelist
     prompt = genparams.get("input", genparams.get("text", ""))
     prompt = prompt.strip()
     voice = 1
@@ -3406,10 +3736,15 @@ def tts_generate(genparams):
         voice = simple_lcg_hash(voicestr.strip()) if voicestr else 1
     inputs = tts_generation_inputs()
     inputs.custom_speaker_voice = normalized_voice.encode("UTF-8")
-    ttsinstruction = genparams.get("instruction", "")
+    # OpenAI's /v1/audio/speech schema calls this field `instructions`.
+    # Keep KoboldCpp's historical singular spelling as a compatibility alias.
+    ttsinstruction = genparams.get("instructions", "")
+    if not isinstance(ttsinstruction, str) or not ttsinstruction:
+        legacy_instruction = genparams.get("instruction", "")
+        ttsinstruction = legacy_instruction if isinstance(legacy_instruction, str) else ""
     ttslang = genparams.get("language", "en")
     # if no instruction provided, extract from text
-    if not genparams.get("instruction", ""):
+    if not ttsinstruction:
         prompt, ttsinstruction = tts_extract_instruction(prompt)
     inputs.speaker_instruction = ttsinstruction.encode("UTF-8")
     inputs.language = ttslang.encode("UTF-8")
@@ -3434,6 +3769,34 @@ def tts_generate(genparams):
     if reference_audio and reference_audio.startswith("data:audio"):
         reference_audio = reference_audio.split(",", 1)[1]
     inputs.reference_audio = reference_audio.encode("UTF-8")
+    inputs.reference_text = genparams.get("reference_text", "").encode("UTF-8")
+    audiocpp_option_names = (
+        "exaggeration", "guidance_scale", "temperature", "repetition_penalty",
+        "min_p", "top_p", "top_k", "flow_guidance_scale", "max_tokens",
+        "max_new_tokens", "do_sample", "stop_on_eos", "num_inference_steps",
+        "text_chunk_size", "text_chunk_mode", "preset", "voice_id", "eos_bias",
+        "min_tokens", "template_name", "instruct", "emotion",
+        "x_vector_only_mode", "subtalker_do_sample", "subtalker_temperature",
+        "subtalker_top_k", "subtalker_top_p", "stream_chunk_policy",
+        "stream_frames_per_event")
+    audiocpp_options = {
+        key: genparams[key] for key in audiocpp_option_names
+        if key in genparams and isinstance(genparams[key], (str, int, float, bool))
+    }
+    # Retain the original case for Audio.cpp families with named voices while
+    # leaving the longstanding normalized field unchanged for legacy models.
+    audiocpp_options["__kcpp_voice"] = voicestr.strip()
+    inputs.audiocpp_extra_params_json = json.dumps(audiocpp_options).encode("UTF-8")
+    if (handle.tts_requires_reference_text(inputs) and
+            handle.whisper_is_speech_model_loaded()):
+        reference_text = voice_transcript_cache.get(reference_audio, "")
+        if not reference_text:
+            print("Reference text missing; transcribing the TTS reference audio with Whisper...")
+            reference_text = whisper_generate({"audio_data": reference_audio, "language": "auto"}).strip()
+            if reference_text:
+                voice_transcript_cache[reference_audio] = reference_text
+        if reference_text:
+            inputs.reference_text = reference_text.encode("UTF-8")
     ret = handle.tts_generate(inputs)
     outstr = ""
     if ret.status==1:
@@ -3581,190 +3944,363 @@ def detokenize_ids(tokids,addspecial):
             detokstr = ctypes.string_at(detok).decode("UTF-8","ignore")
     return detokstr
 
-# Performs a web search using DuckDuckGo and extracts text content from the top results.
-def websearch(query):
-    global websearch_lastquery
-    global websearch_lastresponse
-    global nocertify
-    # DDG already normalizes whitespace, but we optimize a tiny bit by doing it ourselves.
-    query = re.sub(r'\s+', ' ', query).strip()
-    if not query:
-        return []
-    # Clamp query to supported 500 decoded UTF-8 bytes, not codepoints.
-    query = query.encode('utf-8', errors='ignore')[:500].decode('utf-8', errors='ignore')
-    if query==websearch_lastquery:
-        print("\nReturning cached websearch...")
-        return websearch_lastresponse
-    import difflib
-    from html.parser import HTMLParser
-    num_results = 3
-    searchresults = []
-    utfprint("\nPerforming new websearch...",1)
+def _websearch_url(url):
+    """Validate a public HTTP(S) target and preserve existing URL escapes."""
+    import ipaddress
+    parts = urllib.parse.urlsplit(url.strip())
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        raise ValueError("expected an HTTP(S) URL")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("credentials in URLs are not allowed")
+    hostname = parts.hostname.rstrip('.').encode('idna').decode('ascii')
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    addresses = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
+        raise ValueError("local and private network URLs are not allowed")
+    netloc = f"[{hostname}]" if ':' in hostname else hostname
+    if parts.port is not None:
+        netloc += f":{parts.port}"
+    return urllib.parse.urlunsplit((parts.scheme, netloc,
+        urllib.parse.quote(parts.path, safe="/%:@!$&'()*+,;=-._~"),
+        urllib.parse.quote(parts.query, safe="%/:?@!$&'()*+,;=-._~"), ""))
 
-    def fetch_searched_webpage(url, random_agent=False):
-        from urllib.parse import quote, urlsplit, urlunsplit
-        uagent = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'
-        if random_agent:
-            agents = ["Mozilla/5.0 (Macintosh; Intel Mac OS X 13_2) Gecko/20100101 Firefox/114.0",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.1823.79 Safari/537.36 Edg/114.0.1823.79",
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.5938.132 Safari/537.36"]
-            uagent = random.choice(agents)
-        if args.debugmode:
-            utfprint(f"WebSearch URL: {url}")
-        # Encode non-ASCII parts of the URL
-        try:
-            split_url = urlsplit(url)
-            encoded_path = quote(split_url.path)
-            encoded_url = urlunsplit((split_url.scheme, split_url.netloc, encoded_path, split_url.query, split_url.fragment))
 
-            ssl_cert_dir = os.environ.get('SSL_CERT_DIR')
-            if not ssl_cert_dir and not nocertify and os.name != 'nt':
-                os.environ['SSL_CERT_DIR'] = '/etc/ssl/certs'
+def _websearch_fetch(url, random_agent=False):
+    """Fetch bounded HTML/plain text, honoring the server's encoding."""
+    class PublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+        max_redirections = 5
 
-            req = urllib.request.Request(encoded_url, headers={'User-Agent': uagent})
-            with urllib.request.urlopen(req, timeout=30) as response:
-                html_content = response.read().decode('utf-8', errors='ignore')
-                return html_content
-        except urllib.error.HTTPError: #we got blocked? try 1 more time with a different user agent
-            try:
-                req = urllib.request.Request(encoded_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36'})
-                with urllib.request.urlopen(req, timeout=30) as response:
-                    html_content = response.read().decode('utf-8', errors='ignore')
-                    return html_content
-            except Exception as e:
-                utfprint(f"Error fetching text from URL {url}: {e}",1)
-                return ""
-        except Exception as e:
-            utfprint(f"Error fetching text from URL {url}: {e}",1)
-            return ""
-    def fetch_webpages_parallel(urls):
-        with ThreadPoolExecutor() as executor:
-            # Submit tasks and gather results
-            results = list(executor.map(fetch_searched_webpage, urls))
-        return results
-
-    def normalize_page_text(text):
-        text = re.sub(r'\s+([.,!?])', r'\1', text)  # Remove spaces before punctuation
-        # text = re.sub(r'([.,!?])([^\s])', r'\1 \2', text) # Ensure a single space follows punctuation, if not at the end of a line
-        return text
-
-    class VisibleTextParser(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.texts = []
-            self.is_script_or_style = False
-        def handle_starttag(self, tag, attrs):
-            if tag in {'script', 'style'}:
-                self.is_script_or_style = True
-        def handle_endtag(self, tag):
-            if tag in {'script', 'style'}:
-                self.is_script_or_style = False
-        def handle_data(self, data):
-            if not self.is_script_or_style and data.strip():
-                self.texts.append(data.strip())
-        def get_text(self):
-            return ' '.join(self.texts)
-
-    class ExtractResultsParser(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.titles = []
-            self.urls = []
-            self.descs = []
-            self.recordingTitle = False
-            self.recordingUrl = False
-            self.recordingDesc = False
-            self.currsegmenttxt = ""
-
-        def handle_starttag(self, tag, attrs):
-            if tag == "a":
-                # Check if the "class" attribute matches the target class
-                for attr_name, attr_value in attrs:
-                    if not self.recordingTitle and attr_name == "class" and "result__a" in attr_value.split():
-                        self.recordingTitle = True
-                        self.currsegmenttxt = ""
-                    if not self.recordingUrl and attr_name == "class" and "result__url" in attr_value.split():
-                        self.recordingUrl = True
-                        self.currsegmenttxt = ""
-                    if not self.recordingDesc and attr_name == "class" and "result__snippet" in attr_value.split():
-                        self.recordingDesc = True
-                        self.currsegmenttxt = ""
-
-        def handle_endtag(self, tag):
-            if tag == "a" and self.recordingTitle:
-                self.recordingTitle = False
-                self.titles.append(self.currsegmenttxt.strip())
-                self.currsegmenttxt = ""
-            if tag == "a" and self.recordingUrl:
-                self.recordingUrl = False
-                self.urls.append(f"https://{self.currsegmenttxt.strip()}")
-                self.currsegmenttxt = ""
-            if tag == "a" and self.recordingDesc:
-                self.recordingDesc = False
-                self.descs.append(self.currsegmenttxt.strip())
-                self.currsegmenttxt = ""
-
-        def handle_data(self, data):
-            if self.recordingTitle or self.recordingDesc or self.recordingUrl:
-                self.currsegmenttxt += data
-
-    # DDG supports `+` as spaces, which is more readable and compact than `%20`.
-    # Literal pluses get themselves encoded as `%2B`.
-    # And `_plus` method variant correctly encodes `/` to `%2F` by default.
-    # The variant was practically made for what we do here.
-    encoded_query = urllib.parse.quote_plus(query)
-    search_url = f"https://html.duckduckgo.com/html/?q={encoded_query}"
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return super().redirect_request(req, fp, code, msg, headers, _websearch_url(newurl))
 
     try:
-        search_html = fetch_searched_webpage(search_url, random_agent=True)
-        parser = ExtractResultsParser()
-        parser.feed(search_html)
-        titles = parser.titles[:num_results]
-        searchurls = parser.urls[:num_results]
-        descs = parser.descs[:num_results]
+        url = _websearch_url(url)
+        if not os.environ.get('SSL_CERT_DIR') and not nocertify and os.name != 'nt':
+            os.environ['SSL_CERT_DIR'] = '/etc/ssl/certs'
+        user_agent = 'Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)'
+        if random_agent:
+            user_agent = random.choice([
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_2) Gecko/20100101 Firefox/114.0",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.1823.79 Safari/537.36 Edg/114.0.1823.79",
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.5938.132 Safari/537.36",
+            ])
+        user_agents = [user_agent,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/109.0.0.0 Safari/537.36"]
+        opener = urllib.request.build_opener(PublicRedirectHandler())
+        for attempt, current_agent in enumerate(user_agents):
+            request = urllib.request.Request(url, headers={
+                "User-Agent": current_agent,
+            })
+            try:
+                with opener.open(request, timeout=20) as response:
+                    content_type = response.headers.get_content_type().lower()
+                    if content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                        raise ValueError(f"unsupported content type: {content_type}")
+                    limit = 4 * 1024 * 1024
+                    body = response.read(limit + 1)
+                    if len(body) > limit:
+                        raise ValueError(f"page exceeds {limit} bytes")
+                    charset = response.headers.get_content_charset()
+                    if not charset and content_type != "text/plain":
+                        # Older pages sometimes declare the encoding only in a meta tag.
+                        match = re.search(br'<meta\b[^>]*\bcharset\s*=\s*[\x22\x27\s]*([\w-]+)', body[:4096], re.I)
+                        charset = match.group(1).decode('ascii') if match else None
+                    try:
+                        text = body.decode(charset or 'utf-8-sig', errors='replace')
+                    except LookupError:
+                        text = body.decode('utf-8-sig', errors='replace')
+                    return text, content_type
+            except urllib.error.HTTPError:
+                if attempt + 1 == len(user_agents):
+                    raise
+    except Exception as e:
+        utfprint(f"WebSearch fetch failed for {url}: {e}", 1)
+        return "", ""
 
-        if len(descs)==0 or len(titles)==0 or len(descs)==0:
-            utfprint("No results found! Maybe something went wrong...",1)
+
+def _websearch_parse_results(source, search_url):
+    """Keep each title, actual link and optional snippet in the same record."""
+    from html.parser import HTMLParser
+
+    class ResultsParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.results = []
+            self.current = None
+            self.field = None
+            self.field_tag = None
+            self.field_depth = 0
+            self.is_ad = False
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            classes = (attrs.get('class') or '').split()
+            if 'result' in classes:
+                self.current = None
+                self.field = None
+                self.is_ad = 'result--ad' in classes
+            if self.is_ad:
+                return
+            if self.field and tag in {'br', 'div', 'p'}:
+                self.handle_data(' ')
+            if tag == 'a' and 'result__a' in classes:
+                self.current = {"title": "", "url": attrs.get('href') or '', "desc": "", "content": ""}
+                self.results.append(self.current)
+                self.field, self.field_tag, self.field_depth = 'title', tag, 1
+            elif 'result__snippet' in classes and self.current is not None:
+                self.field, self.field_tag, self.field_depth = 'desc', tag, 1
+            elif self.field and tag == self.field_tag:
+                self.field_depth += 1
+
+        def handle_endtag(self, tag):
+            if self.field and tag in {'div', 'p'}:
+                self.handle_data(' ')
+            if self.field and tag == self.field_tag:
+                self.field_depth -= 1
+                if self.field_depth == 0:
+                    self.field = None
+
+        def handle_data(self, data):
+            if self.field and self.current is not None:
+                self.current[self.field] += data
+
+    parser = ResultsParser()
+    parser.feed(source)
+    parser.close()
+    results, seen = [], set()
+    for result in parser.results:
+        try:
+            if not result['url']:
+                continue
+            url = urllib.parse.urljoin(search_url, result['url'])
+            parts = urllib.parse.urlsplit(url)
+            if parts.hostname in {'duckduckgo.com', 'www.duckduckgo.com', 'html.duckduckgo.com'}:
+                url = urllib.parse.parse_qs(parts.query).get('uddg', [url])[0]
+            parts = urllib.parse.urlsplit(url)
+            if parts.scheme not in {'http', 'https'} or not parts.hostname:
+                continue
+            url = urllib.parse.urlunsplit(parts._replace(fragment=''))
+            result['title'] = ' '.join(result['title'].split())
+            result['desc'] = ' '.join(result['desc'].split())
+            if not result['title'] or url in seen:
+                continue
+            result['url'] = url
+            results.append(result)
+            seen.add(url)
+        except ValueError:
+            continue
+    return results
+
+
+def _websearch_extract_text(source):
+    """Adapt the agent's HTML-to-text converter, preserving paragraph boundaries."""
+    from html.parser import HTMLParser
+
+    class TextExtractor(HTMLParser):
+        block_tags = {'address', 'article', 'aside', 'blockquote', 'br', 'div', 'dl', 'dt', 'dd', 'form',
+                      'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main',
+                      'ol', 'p', 'pre', 'section', 'table', 'tr', 'ul'}
+        ignored_tags = {'head', 'script', 'style', 'noscript', 'template', 'svg', 'nav', 'footer',
+                        'button', 'select', 'textarea'}
+        void_tags = {'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
+                     'param', 'source', 'track', 'wbr'}
+
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.parts = []
+            self.stack = []
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            # HTML permits omitting </head>; HTMLParser does not close it for us.
+            if tag == 'body':
+                self.stack.clear()
+            ignored = (bool(self.stack and self.stack[-1][1]) or tag in self.ignored_tags
+                       or 'hidden' in attrs or (attrs.get('aria-hidden') or '').lower() == 'true'
+                       or bool(re.search(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b',
+                                         attrs.get('style') or '', re.I)))
+            if not ignored:
+                if tag in self.block_tags:
+                    self.parts.append('\n\n')
+                elif tag in {'td', 'th'}:
+                    self.parts.append(' ')
+            if tag not in self.void_tags:
+                self.stack.append((tag, ignored))
+
+        def handle_endtag(self, tag):
+            if tag in self.block_tags and not (self.stack and self.stack[-1][1]):
+                self.parts.append('\n\n')
+            for i in range(len(self.stack) - 1, -1, -1):
+                if self.stack[i][0] == tag:
+                    del self.stack[i:]
+                    break
+
+        def handle_data(self, data):
+            if not (self.stack and self.stack[-1][1]):
+                # Source-code newlines are spaces, not paragraph breaks.
+                self.parts.append(re.sub(r'\s+', ' ', data))
+
+    parser = TextExtractor()
+    parser.feed(source)
+    parser.close()
+    text = ''.join(parser.parts).replace('\u00ad', '').replace('\u200b', '')
+    return '\n\n'.join(' '.join(block.split()) for block in text.split('\n\n') if block.strip())
+
+
+def _websearch_excerpt(text, query, title, desc, max_chars=2800):
+    """Rank overlapping passages; snippets need not be contiguous or verbatim."""
+    import unicodedata
+    from bisect import bisect_left, bisect_right
+
+    # Character tokens also allow matching scripts that do not use spaces.
+    token_pattern = re.compile(r'[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]|'
+                               r'[^\W_\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]+', re.UNICODE)
+    stopwords = set('a an and are as at be been but by can for from had has have he her his how i '
+                    'in is it its of on or our she that the their them there these they this to '
+                    'was we were what when where which who will with you your'.split())
+
+    def tokens(value):
+        return [m.group() for m in token_pattern.finditer(unicodedata.normalize('NFKC', value).casefold())]
+
+    # Normalize each source token separately so offsets still address readable text.
+    matches = list(token_pattern.finditer(text))
+    if not matches:
+        return ''
+    words = [unicodedata.normalize('NFKC', m.group()).casefold() for m in matches]
+    offsets = [m.start() for m in matches]
+    desc_words = tokens(desc)
+    targets = [set(tokens(value)) - stopwords for value in (desc, query, title)]
+    if not any(targets):
+        return ''
+    all_targets = set.union(*targets)
+    desc_pairs = set(zip(desc_words, desc_words[1:]))
+    # Start at paragraphs as well as inside long paragraphs; overlap prevents
+    # a match near a window boundary from being lost.
+    starts = set(range(0, len(words), 80))
+    starts.update(bisect_left(offsets, pos) for pos in range(0, len(text), max(1, max_chars // 2)))
+    starts.update(bisect_right(offsets, m.end() - 1) for m in re.finditer(r'\n\s*\n', text))
+    best_score, best_span = 0, None
+    for start in sorted(starts):
+        if start >= len(words):
+            continue
+        end = min(start + 360, bisect_right(offsets, offsets[start] + max_chars - 1))
+        while end > start and matches[end - 1].end() - offsets[start] > max_chars:
+            end -= 1
+        if end <= start:
+            continue
+        window = words[start:end]
+        present = set(window) - stopwords
+        counts = [len(present & target) for target in targets]
+        coverage = [count / len(target) if target else 0 for count, target in zip(counts, targets)]
+        # Keep the DDG snippet when a fetched page has no credible supporting text.
+        snippet_match = counts[0] >= min(3, len(targets[0])) and coverage[0] >= 0.5
+        query_match = counts[1] >= min(2, len(targets[1])) and coverage[1] >= 0.6
+        if not (snippet_match or query_match):
+            continue
+        phrase_score = len(desc_pairs & set(zip(window, window[1:]))) / max(1, len(desc_pairs))
+        score = 3 * coverage[0] + 2 * coverage[1] + coverage[2] + phrase_score
+        # Prefer less surrounding noise when two passages have equal coverage.
+        score += 0.1 * len(present & all_targets) / max(1, len(present))
+        if score > best_score:
+            best_score, best_span = score, (offsets[start], matches[end - 1].end())
+    if best_span is None:
+        return ''
+    start, end = best_span
+    # Include punctuation, but stop before the next word or the size limit.
+    while end < len(text) and end - start < max_chars and not text[end].isalnum():
+        end += 1
+    return text[start:end].strip()
+
+
+# Performs a web search using DuckDuckGo and extracts relevant passages from the top results.
+def websearch(query):
+    global websearch_lastquery, websearch_lastresponse
+    query = ' '.join(query.split())
+    query = query.encode('utf-8', errors='ignore')[:500].decode('utf-8', errors='ignore').strip()
+    if not query:
+        return []
+    if query == websearch_lastquery:
+        print("\nReturning cached websearch...")
+        return websearch_lastresponse
+    utfprint("\nPerforming new websearch...", 1)
+    search_url = 'https://html.duckduckgo.com/html/?q=' + urllib.parse.quote_plus(query)
+    try:
+        search_html, _ = _websearch_fetch(search_url, random_agent=True)
+        results = _websearch_parse_results(search_html, search_url)[:6]
+        if not results:
+            utfprint("WebSearch returned no results (the search engine may be unavailable or blocking requests).", 1)
             return []
 
-        fetchedcontent = fetch_webpages_parallel(searchurls)
-        for i in range(len(descs)):
-            # dive into the results to try and get even more details
-            title = titles[i]
-            url = searchurls[i]
-            desc = descs[i]
-            pagedesc = ""
+        def enrich(result):
             try:
-                desclen = len(desc)
-                html_content = fetchedcontent[i]
-                parser2 = VisibleTextParser()
-                parser2.feed(html_content)
-                scraped = parser2.get_text().strip()
-                scraped = normalize_page_text(scraped)
-                desc = normalize_page_text(desc)
-                s = difflib.SequenceMatcher(None, scraped.lower(), desc.lower(), autojunk=False)
-                matches = s.find_longest_match(0, len(scraped), 0, desclen)
-                if matches.size > 100 and desclen-matches.size < 100: #good enough match
-                    # expand description by some chars both sides
-                    expandamtbefore = 200
-                    expandamtafter = 800
-                    startpt = matches.a - expandamtbefore
-                    startpt = 0 if startpt < 0 else startpt
-                    endpt =  matches.a + expandamtafter + desclen
-                    pagedesc = scraped[startpt:endpt].strip()
-            except Exception:
-                pass
-            searchresults.append({"title":title,"url":url,"desc":desc,"content":pagedesc})
+                source, content_type = _websearch_fetch(result['url'])
+                text = source if content_type == 'text/plain' else _websearch_extract_text(source)
+                result['content'] = _websearch_excerpt(text, query, result['title'], result['desc'])
+                reason = ('page text' if result['content'] else 'fetch failed' if not source else
+                          'no visible text' if not text else 'no qualifying passage')
+                utfprint(f"WebSearch {result['url']}: {len(text)} extracted characters, "
+                         f"{len(result['content'])} excerpt characters ({reason})", 0)
+            except Exception as e:
+                utfprint(f"WebSearch extraction failed for {result['url']}: {e}", 1)
+            return result
 
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            enriched = list(executor.map(enrich, results[:3]))
+            if sum(bool(result['content']) for result in enriched) < 3:
+                enriched.extend(executor.map(enrich, results[3:]))
+        # Prefer usable pages, then retain search rank among the three selected results.
+        selected = sorted(range(len(enriched)), key=lambda i: (not bool(enriched[i]['content']), i))[:3]
+        results = [enriched[i] for i in sorted(selected)]
     except Exception as e:
-        utfprint(f"Error fetching URL {search_url}: {e}",1)
+        utfprint(f"WebSearch failed: {e}", 1)
         return []
-    if len(searchresults) > 0:
-        websearch_lastquery = query
-        websearch_lastresponse = searchresults
-    return searchresults
+    websearch_lastquery = query
+    websearch_lastresponse = results
+    return results
+
+def get_koboldcpp_websearch_mcp_tool():
+    return {
+        "name": KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME,
+        "description": "Search the web and return relevant results with excerpts from their pages.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "The web search query.",
+                },
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+    }
+
+def call_koboldcpp_websearch_mcp(request_id, callparams):
+    arguments = callparams.get("arguments", {})
+    query = arguments.get("query") if isinstance(arguments, dict) else None
+    if not isinstance(query, str) or not query.strip():
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {
+                "code": -32602,
+                "message": "Invalid arguments: 'query' must be a non-empty string",
+            },
+        }
+    results = websearch(query)
+    return {
+        "jsonrpc": "2.0",
+        "id": request_id,
+        "result": {
+            "content": [{
+                "type": "text",
+                "text": json.dumps(results, ensure_ascii=False),
+            }],
+            "structuredContent": {"results": results},
+        },
+    }
 
 def is_port_in_use(portNum):
     try:
@@ -3932,16 +4468,16 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
                 continue
             params[key] = value.strip()
         return json.dumps({"name": fn_name, "arguments": params})
-    def parse_glm(text: str) -> str:
+    def parse_tagged_arguments(text: str, prefix="arg") -> str:
         text = text.strip()
-        # Extract function name: it's the first thing before any <arg_key>
+        # The function name precedes the tagged key/value pairs.
         fn_match = re.match(r"^\s*([^\<\s]+)", text)
         if not fn_match:
             return text
         fn_name = fn_match.group(1).strip()
         # Extract all key/value pairs
-        keys = re.findall(r"<arg_key>(.*?)</arg_key>", text)
-        values = re.findall(r"<arg_value>(.*?)</arg_value>", text)
+        keys = re.findall(fr"<{prefix}_key>(.*?)</{prefix}_key>", text, re.DOTALL)
+        values = re.findall(fr"<{prefix}_value>(.*?)</{prefix}_value>", text, re.DOTALL)
         params = {}
         for i in range(min(len(keys), len(values))):
             params[keys[i].strip()] = values[i].strip()
@@ -4097,8 +4633,9 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
     if check_ok and len(check_ok)>0:
         return text #is valid JSON or parsable
 
-    if "<arg_key>" in text and "<arg_value>" in text: # handle glm with args
-        return parse_glm(text)
+    for prefix in ("arg", "param"): # GLM and Xing tagged arguments
+        if f"<{prefix}_key>" in text and f"<{prefix}_value>" in text:
+            return parse_tagged_arguments(text, prefix)
 
     if "<function=" in text: # handle qwen3.5
         return parse_qwen35(text)
@@ -4113,7 +4650,7 @@ def toolcall_to_normalized_json(text,start_tag,end_tag,required_match_txt): #con
         return parse_deepseek_r1_sep(text)
 
     if ' ' not in text and '\n' not in text: # handle glm without args
-        return parse_glm(text)
+        return parse_tagged_arguments(text)
 
     if 'functions.' in text and "commentary" in start_tag:  # handle GPT-OSS
         return parse_gpt_oss(text)
@@ -4224,7 +4761,15 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
                 parser.stream.skip(1)
                 return parser.parse_statements( ("name:endgeneration",), drop_needle=True)
         from jinja2.sandbox import ImmutableSandboxedEnvironment
-        jinja_env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True,  extensions=[IgnoreGenerationTags,loopcontrols])
+        # Jinja calls finalize on output expressions after evaluating the template logic.
+        # Keep content iterable, but render a directly emitted text-only list as its text.
+        text_only_content = {}
+        def finalize_output(value):
+            content = text_only_content.get(id(value))
+            if content is value and content is not None:
+                return content[0]["text"]
+            return value
+        jinja_env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, finalize=finalize_output, extensions=[IgnoreGenerationTags,loopcontrols])
         # sanitize messages to remove none types
         messages = json.loads(json.dumps(messages_orig))
         for m in messages:
@@ -4252,6 +4797,8 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
                         normalized.append(item)
                 if turn_text:
                     normalized.append({"type": "text","text": turn_text})
+                    if all(item.get("type") == "text" for item in m["content"]):
+                        text_only_content[id(normalized)] = normalized
                 m["content"] = normalized
         for m in messages: # Fix tool_calls arguments and content if parsable
             if m.get("tool_calls"):
@@ -4272,17 +4819,26 @@ def format_jinja(messages_orig, tools, chat_template_kwargs=None):
         assist_should_prefill = False
         chat_template_kwargs = chat_template_kwargs or {}
         last_assist_msg = ""
+        single_assistant_prefill = False
+        assistant_prefill_marker = "\ue000740915260831\ue001"
         if messages:
             last_assist_msg = messages[-1]["content"]
             assist_should_prefill = (messages and messages[-1]["role"].lower() == "assistant" and last_assist_msg and isinstance(last_assist_msg, str) and len(last_assist_msg.strip())>0) #avoid single character newline or space content
             last_assist_msg = "" if not assist_should_prefill else last_assist_msg
-            messages_for_render = messages[:-1] if len(messages) > 1 and assist_should_prefill else messages
+            single_assistant_prefill = assist_should_prefill and len(messages) == 1
+            messages_for_render = messages if single_assistant_prefill else (messages[:-1] if assist_should_prefill else messages)
+            if single_assistant_prefill:
+                messages_for_render[0]["content"] = assistant_prefill_marker
+        render_eos_token = "" if single_assistant_prefill else cached_eos_token
+        add_generation_prompt = not single_assistant_prefill
         if tools and len(tools)>0:
-            text = jinja_compiled_template.render(messages=messages_for_render, tools=tools, add_generation_prompt=True, bos_token="", eos_token="", **chat_template_kwargs)
+            text = jinja_compiled_template.render(messages=messages_for_render, tools=tools, add_generation_prompt=add_generation_prompt, bos_token="", eos_token=render_eos_token, **chat_template_kwargs)
         else:
-            text = jinja_compiled_template.render(messages=messages_for_render, add_generation_prompt=True, bos_token="", eos_token="", **chat_template_kwargs)
-        if assist_should_prefill and text and last_assist_msg: # handle prefill continuations
-            text = text + last_assist_msg
+            text = jinja_compiled_template.render(messages=messages_for_render, add_generation_prompt=add_generation_prompt, bos_token="", eos_token=render_eos_token, **chat_template_kwargs)
+        if single_assistant_prefill and text and assistant_prefill_marker in text:
+            text = text[:text.find(assistant_prefill_marker)] + last_assist_msg
+        elif assist_should_prefill and last_assist_msg: # handle prefill continuations
+            text = (text or "") + last_assist_msg
         return text if text else None
     except Exception as e:
         print(f"Jinja formatting failed: {e}")
@@ -4337,6 +4893,124 @@ def normalize_openai_tools_input(tools):
             # implementations and cannot be exposed to the local model as functions.
             print(f"Dropped unsupported tool: {tool}")
     return normalized
+
+def normalize_responses_tools_input(tools):
+    """Convert Responses API function tools to Chat Completions format internally."""
+    normalized = []
+    if not isinstance(tools, list):
+        print(f"Dropped unsupported tools value: {tools}")
+        return normalized
+    for tool in tools:
+        if not isinstance(tool, dict) or tool.get("type") != "function":
+            print(f"Dropped unsupported tool: {tool}")
+            continue
+        if isinstance(tool.get("function"), dict):
+            normalized.append(tool)  # tolerate the old, non-standard workaround
+            continue
+        if not tool.get("name"):
+            print(f"Dropped unsupported tool: {tool}")
+            continue
+        function = {
+            "name": tool["name"],
+            "description": tool.get("description", ""),
+            "parameters": tool.get("parameters", {"type": "object", "properties": {}}),
+        }
+        if "strict" in tool:
+            function["strict"] = tool["strict"]
+        normalized.append({"type": "function", "function": function})
+    return normalized
+
+def convert_responses_input_items(raw_input):
+    """Convert Responses input items to the Chat Completions messages used internally."""
+    if isinstance(raw_input, str):
+        return [{"role": "user", "content": raw_input}]
+    if not isinstance(raw_input, list):
+        return []
+
+    def convert_content(content):
+        if not isinstance(content, list):
+            return content
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            part_type = part.get("type")
+            if part_type in ("input_text", "output_text", "text"):
+                parts.append({"type": "text", "text": part.get("text", "")})
+            elif part_type == "input_image":
+                img = part.get("image_url", part.get("source", {}))
+                parts.append({"type": "image_url", "image_url": {"url": img}})
+        if all(part.get("type") == "text" for part in parts):
+            return "".join(part.get("text", "") for part in parts)
+        return parts
+
+    converted = []
+    for item in raw_input:
+        if isinstance(item, str):
+            converted.append({"role": "user", "content": item})
+            continue
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type", "message")
+        if item_type == "function_call":
+            call_id = item.get("call_id", item.get("id", ""))
+            tool_call = {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": item.get("name", ""),
+                    "arguments": item.get("arguments", "{}"),
+                },
+            }
+            if converted and converted[-1].get("role") == "assistant" and converted[-1].get("tool_calls"):
+                converted[-1]["tool_calls"].append(tool_call)
+            else:
+                converted.append({"role": "assistant", "content": None, "tool_calls": [tool_call]})
+        elif item_type == "function_call_output":
+            converted.append({
+                "role": "tool",
+                "tool_call_id": item.get("call_id", ""),
+                "content": convert_content(item.get("output", "")),
+            })
+        elif item_type == "message":
+            converted.append({
+                "role": item.get("role", "user"),
+                "content": convert_content(item.get("content", "")),
+            })
+    return converted
+
+def filter_tools_for_tool_choice(tools, tool_choice):
+    """Return the tools exposed to the model after applying an explicit tool choice."""
+    choice_type = ""
+    requested_name = None
+    if isinstance(tool_choice, str):
+        choice_type = tool_choice.lower()
+    elif isinstance(tool_choice, dict):
+        choice_type = str(tool_choice.get("type", "")).lower()
+        function = tool_choice.get("function")
+        if choice_type == "function" and isinstance(function, dict):
+            requested_name = function.get("name")
+        elif choice_type in ("function", "tool"):
+            # OpenAI Responses uses {"type":"function","name":"..."}; Anthropic uses
+            # {"type":"tool","name":"..."}.
+            requested_name = tool_choice.get("name")
+
+    if choice_type == "none":
+        return [], None, True
+    if not isinstance(requested_name, str) or not requested_name:
+        return tools, None, False
+
+    requested_name_folded = requested_name.casefold()
+    matching_tools = []
+    canonical_name = requested_name
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        name = function.get("name") if isinstance(function, dict) else None
+        if isinstance(name, str) and name.casefold() == requested_name_folded:
+            matching_tools.append(tool)
+            if len(matching_tools) == 1:
+                canonical_name = name
+    return matching_tools, canonical_name, False
 
 def normalize_tool_call_resp(obj): # Normalize various tool call formats to OpenAI format
     if "type" in obj and "function" in obj: # Already in OpenAI format
@@ -4466,7 +5140,8 @@ def extract_tool_info_from_tool_array(chosen_tool, tools_array):
         if isinstance(chosen_tool, str):
             found_function = chosen_tool
         elif isinstance(chosen_tool, dict): #if we can match the tool name, we must use that tool, remove all other tools
-            found_function = chosen_tool.get('function').get('name')
+            function = chosen_tool.get('function')
+            found_function = function.get('name') if isinstance(function, dict) else chosen_tool.get('name', '')
         #if we find the function in tools, remove all other tools except the one matching the function name
         for tool in tools_array:
             if found_function and tool.get('type') == "function" and tool.get('function').get('name').lower() == found_function.lower():
@@ -4764,11 +5439,69 @@ def apply_forced_sysprompt(genparams, api_format):
     return genparams
 
 
+def apply_ollama_options(genparams):
+    # Map the sampler/length settings from an Ollama request's "options" object onto genparams.
+    # Shared by the Ollama /api/generate and /api/chat endpoints.
+    ollamaopts = genparams.get('options', {})
+    if not isinstance(ollamaopts, dict):
+        return
+    if "num_predict" in ollamaopts:
+        genparams["max_length"] = ollamaopts.get('num_predict', args.defaultgenamt)
+    if "num_ctx" in ollamaopts:
+        genparams["max_context_length"] = ollamaopts.get('num_ctx', maxctx)
+    if "temperature" in ollamaopts:
+        genparams["temperature"] = ollamaopts.get('temperature', 0.7)
+    if "top_k" in ollamaopts:
+        genparams["top_k"] = ollamaopts.get('top_k', 100)
+    if "top_p" in ollamaopts:
+        genparams["top_p"] = ollamaopts.get('top_p', 0.9)
+    if "seed" in ollamaopts:
+        genparams["sampler_seed"] = tryparseint(ollamaopts.get('seed', -1),-1)
+    if "stop" in ollamaopts:
+        stop_sequences = ollamaopts.get('stop')
+        if isinstance(stop_sequences, list):
+            # The transform appends template delimiters, so do not mutate the request's options list.
+            genparams["stop_sequence"] = list(stop_sequences)
+        elif isinstance(stop_sequences, str):
+            genparams["stop_sequence"] = [stop_sequences]
+        else:
+            genparams["stop_sequence"] = []
+
+
+class CompletionPromptError(ValueError):
+    """An invalid or unsupported OpenAI Completions prompt."""
+
+
+def normalize_completion_prompt(prompt):
+    # The generation backend accepts one text prompt per request. Do not join
+    # batches or stringify token IDs: either would silently change the input.
+    if prompt is None:
+        return ""
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list) and prompt:
+        if all(isinstance(item, str) for item in prompt):
+            if len(prompt) == 1:
+                return prompt[0]
+            raise CompletionPromptError(
+                "Prompt batches are not supported. Send one text prompt per request.")
+        if all(type(item) is int for item in prompt) or all(
+                isinstance(item, list) and all(type(token) is int for token in item)
+                for item in prompt):
+            raise CompletionPromptError(
+                "Token-ID prompts are not supported. Send the prompt as text.")
+    raise CompletionPromptError(
+        "'prompt' must be a string, null, or an array containing exactly one string.")
+
+
 def transform_genparams(genparams, api_format, use_jinja):
     global chatcompl_adapter, maxctx, thinkformats, cached_jinja_kwargs
 
     if api_format < 0: #not text gen, do nothing
         return
+
+    if api_format == 3:
+        genparams["prompt"] = normalize_completion_prompt(genparams.get("prompt", ""))
 
     jsongrammar = r"""
 root   ::= arr
@@ -4801,9 +5534,9 @@ ws ::= | " " | "\n" [ \t]{0,20}
     #api format 1=basic,2=kai,3=oai,4=oai-chat,5=interrogate,6=ollama,7=ollamachat,8=oai-responses,9=anthropic-messages
     apply_forced_sysprompt(genparams, api_format)
     #alias all nonstandard alternative names for rep pen.
-    rp1 = float(genparams.get('repeat_penalty', 1.0))
-    rp2 = float(genparams.get('repetition_penalty', 1.0))
-    rp3 = float(genparams.get('rep_pen', 1.0))
+    rp1 = tryparsefloat(genparams.get('repeat_penalty', 1.0), 1.0)
+    rp2 = tryparsefloat(genparams.get('repetition_penalty', 1.0), 1.0)
+    rp3 = tryparsefloat(genparams.get('rep_pen', 1.0), 1.0)
     rp_max = max(rp1,rp2,rp3)
     genparams["rep_pen"] = rp_max
     if "use_default_badwordsids" in genparams and "ban_eos_token" not in genparams:
@@ -4811,8 +5544,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
 
     if api_format==1:
         genparams["prompt"] = genparams.get('text', "")
-        genparams["top_k"] = int(genparams.get('top_k', 100))
-        genparams["max_length"] = int(genparams.get('max', args.defaultgenamt))
+        genparams["top_k"] = tryparseint(genparams.get('top_k', 100), 100)
+        genparams["max_length"] = tryparseint(genparams.get('max', args.defaultgenamt), args.defaultgenamt)
 
     elif api_format==2: #note: kobold api does not support tool calling
         adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
@@ -4823,7 +5556,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
         default_adapter = {} if chatcompl_adapter is None else chatcompl_adapter
         adapter_obj = genparams.get('adapter', default_adapter)
         default_max_tok = (genparams.get("max_length", args.defaultgenamt) if (api_format==4 or api_format==7) else args.defaultgenamt)
-        oaiml = tryparseint(genparams.get('max_tokens', genparams.get('max_completion_tokens', default_max_tok)),default_max_tok)
+        oaiml = tryparseint(genparams.get('max_tokens'), tryparseint(genparams.get('max_completion_tokens'), default_max_tok))
         genparams["max_length"] = genparams.get('max_length', oaiml)
         if genparams["max_length"] <= 0:
             genparams["max_length"] = default_max_tok
@@ -4839,11 +5572,27 @@ ws ::= | " " | "\n" [ \t]{0,20}
         genparams["sampler_seed"] = tryparseint(genparams.get('seed', -1),-1)
         genparams["mirostat"] = genparams.get('mirostat_mode', 0)
 
+        if api_format==7: # ollama chat passes sampler settings inside "options", same as /api/generate
+            apply_ollama_options(genparams)
+
         if api_format==4 or api_format==7: #handle ollama chat here too
             if genparams.get("tools"):
                 genparams["tools"] = normalize_openai_tools_input(genparams["tools"])
+            effective_tools, named_tool_choice, tool_choice_none = filter_tools_for_tool_choice(
+                genparams.get("tools", []), genparams.get("tool_choice", "auto"))
+            genparams["tools"] = effective_tools
+            genparams.pop('_tool_choice_function_name', None)
+            if named_tool_choice:
+                genparams['_tool_choice_function_name'] = named_tool_choice
+            if tool_choice_none:
+                # Do not expose or parse tools, and do not let a client-provided internal flag
+                # turn tool handling back on. Historical tool messages still render normally.
+                genparams["using_openai_tools"] = False
             # translate openai chat completion messages format into one big string.
             messages_array = genparams.get('messages', [])
+            for message in messages_array:
+                if isinstance(message, dict) and message.get("role") == "developer":
+                    message["role"] = "system"
             messages_string = adapter_obj.get("chat_start", "")
             system_message_start = adapter_obj.get("system_start", "\n### Instruction:\n")
             system_message_end = adapter_obj.get("system_end", "")
@@ -4860,6 +5609,14 @@ ws ::= | " " | "\n" [ \t]{0,20}
             latest_turn_was_assistant = False
             latest_turn_was_tool = False
 
+            # ollama chat requests structured outputs via "format": either "json" or a JSON schema object
+            if api_format==7 and not genparams.get('response_format', None):
+                ollamaformat = genparams.get('format', None)
+                if isinstance(ollamaformat, str) and ollamaformat.lower() == "json":
+                    genparams['response_format'] = {"type": "json_object"}
+                elif isinstance(ollamaformat, dict) and ollamaformat:
+                    genparams['response_format'] = {"type": "json_schema", "json_schema": {"schema": ollamaformat}}
+
             # handle structured outputs
             respformat = genparams.get('response_format', None)
             if respformat:
@@ -4871,7 +5628,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
                         if decoded:
                             genparams["grammar"] = decoded
                     elif rt.lower() == "json_object":
-                        genparams["grammar"] = jsongrammar
+                        # the shared grammar is rooted at an array for tool calls; a json_object reply is one object
+                        genparams["grammar"] = jsongrammar.replace("root   ::= arr", "root   ::= object", 1)
                 except Exception:
                     # In case of any issues, just do normal gen
                     print("Structured Output not valid - discarded")
@@ -4918,8 +5676,8 @@ ws ::= | " " | "\n" [ \t]{0,20}
                     genparams["using_openai_tools"] = True
                     genparams['_jinja_tool_formatting_used'] = True
                     if api_format == 4:
-                        # Default Jinja tool requests to 0.5 and cap their temperature at 1.0.
-                        genparams["temperature"] = min(tryparsefloat(genparams.get("temperature", 0.5), 0.5), 1.0)
+                        # Default Jinja tool requests to 0.5 and cap their temperature at tools_max_temperature.
+                        genparams["temperature"] = min(tryparsefloat(genparams.get("temperature", 0.5), 0.5), tools_max_temperature)
                 # handle media
                 images_added, audio_added = sweep_media_from_messages(messages_array)
             else:
@@ -5013,7 +5771,7 @@ ws ::= | " " | "\n" [ \t]{0,20}
                             toolparamjson = None
                             toolname = None
                             # Set temperature lower automatically if function calling, cannot exceed 0.5
-                            genparams["temperature"] = (1.0 if genparams.get("temperature", 0.5) > 1.0 else genparams.get("temperature", 0.5))
+                            genparams["temperature"] = (tools_max_temperature if genparams.get("temperature", 0.5) > tools_max_temperature else genparams.get("temperature", 0.5))
                             genparams["using_openai_tools"] = True
                             genparams['_generic_tool_json_array_fix'] = True
                             # Set grammar to llamacpp example grammar to force json response (see https://github.com/ggerganov/llama.cpp/blob/master/grammars/json_arr.gbnf)
@@ -5023,6 +5781,14 @@ ws ::= | " " | "\n" [ \t]{0,20}
                                 toolparamjson = used_tool_json.get('function').get('parameters')
                                 bettergrammarjson = {"type":"array","items":{"type":"object","properties":{"id":{"type":"string","enum":["call_001"]},"type":{"type":"string","enum":["function"]},"function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{}},"required":["name","arguments"],"additionalProperties":False}},"required":["id","type","function"],"additionalProperties":False}}
                                 bettergrammarjson["items"]["properties"]["function"]["properties"]["arguments"] = toolparamjson
+                                # Once the generic path selects a tool, require a call to that tool and honor the
+                                # request's parallel call setting. A function without parameters takes an empty object.
+                                bettergrammarjson["items"]["properties"]["function"]["properties"]["name"]["enum"] = [toolname]
+                                bettergrammarjson["minItems"] = 1
+                                if genparams.get("parallel_tool_calls", True) is False:
+                                    bettergrammarjson["maxItems"] = 1
+                                if toolparamjson is None:
+                                    bettergrammarjson["items"]["properties"]["function"]["properties"]["arguments"] = {"type":"object","properties":{}}
                                 decoded = convert_json_to_gbnf(bettergrammarjson)
                                 if decoded:
                                     genparams["grammar"] = decoded
@@ -5061,15 +5827,26 @@ ws ::= | " " | "\n" [ \t]{0,20}
             genparams["trim_stop"] = True
 
 
-    elif api_format==5:
+    elif api_format==5: #interrogation
         firstimg = genparams.get('image', "")
-        genparams["images"] = [firstimg]
-        genparams["max_length"] = 150
-        adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
-        user_message_start = adapter_obj.get("user_start", "### Instruction:")
-        assistant_message_start = adapter_obj.get("assistant_start", "### Response:")
-        assistant_message_gen = adapter_obj.get("assistant_gen", assistant_message_start)
-        genparams["prompt"] = f"{user_message_start} In one sentence, write a descriptive caption for this image.\n{assistant_message_gen}"
+        image_url = firstimg if firstimg.startswith("data:image") else f"data:image/png;base64,{firstimg}"
+        genparams["messages"] = [
+            {
+                "role": "system",
+                "content": "You are a computer vision inspection tool. Answer from the supplied image (if any) only.",
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "In one to three sentences, write a descriptive caption for this image. Do not hallucinate results if no image is visible. If the image is missing or cannot be viewed, respond with 'Error: Image Vision Failed'.",
+                    },
+                    {"type": "image_url", "image_url": {"url": image_url}},
+                ],
+            },
+        ]
+        transform_genparams(genparams, 4, use_jinja)
 
     elif api_format==6:
         detokstr = ""
@@ -5084,23 +5861,14 @@ ws ::= | " " | "\n" [ \t]{0,20}
             utfprint("Ollama Context Error: " + str(e))
         ollamasysprompt = genparams.get('system', "")
         ollamabodyprompt = f"{detokstr}{user_message_start}{genparams.get('prompt', '')}{assistant_message_gen}"
-        ollamaopts = genparams.get('options', {})
-        if genparams.get('stop',[]) is not None:
-            genparams["stop_sequence"] = genparams.get('stop', [])
-        if "num_predict" in ollamaopts:
-            genparams["max_length"] = ollamaopts.get('num_predict', args.defaultgenamt)
-        if "num_ctx" in ollamaopts:
-            genparams["max_context_length"] = ollamaopts.get('num_ctx', maxctx)
-        if "temperature" in ollamaopts:
-            genparams["temperature"] = ollamaopts.get('temperature', 0.7)
-        if "top_k" in ollamaopts:
-            genparams["top_k"] = ollamaopts.get('top_k', 100)
-        if "top_p" in ollamaopts:
-            genparams["top_p"] = ollamaopts.get('top_p', 0.9)
-        if "seed" in ollamaopts:
-            genparams["sampler_seed"] = tryparseint(ollamaopts.get('seed', -1),-1)
-        if "stop" in ollamaopts:
-            genparams["stop_sequence"] = ollamaopts.get('stop', [])
+        ollama_stop = genparams.get('stop', [])
+        if isinstance(ollama_stop, list):
+            genparams["stop_sequence"] = list(ollama_stop)
+        elif isinstance(ollama_stop, str):
+            genparams["stop_sequence"] = [ollama_stop]
+        else:
+            genparams["stop_sequence"] = []
+        apply_ollama_options(genparams)
         genparams["stop_sequence"].append(user_message_start.strip())
         genparams["stop_sequence"].append(assistant_message_start.strip())
         genparams["trim_stop"] = True
@@ -5110,36 +5878,20 @@ ws ::= | " " | "\n" [ \t]{0,20}
     elif api_format==8: # OpenAI Responses API, oai-responses
         raw_input = genparams.get('input', '')
         raw_instructions = genparams.get('instructions', '')
-        if isinstance(raw_input, str):
-            genparams['messages'] = [{"role": "user", "content": raw_input}]
-        elif isinstance(raw_input, list): # Convert Responses API input items to chat messages format
-            converted = []
-            for item in raw_input:
-                if isinstance(item, dict):
-                    role = item.get("role", "user")
-                    content = item.get("content", "")
-                    # content can itself be a list of typed parts
-                    if isinstance(content, list):
-                        parts = []
-                        for part in content:
-                            if part.get("type") == "input_text":
-                                parts.append({"type": "text", "text": part.get("text", "")})
-                            elif part.get("type") == "input_image":
-                                img = part.get("image_url", part.get("source", {}))
-                                parts.append({"type": "image_url", "image_url": {"url": img}})
-                        content = parts
-                    converted.append({"role": role, "content": content})
-                elif isinstance(item, str):
-                    converted.append({"role": "user", "content": item})
-            genparams['messages'] = converted
-        else:
-            genparams['messages'] = []
+        genparams['messages'] = convert_responses_input_items(raw_input)
         if raw_instructions and isinstance(raw_instructions, str):
             genparams['messages'].insert(0, {"role": "system", "content": raw_instructions})
+        if "max_output_tokens" in genparams and "max_tokens" not in genparams:
+            genparams["max_tokens"] = genparams["max_output_tokens"]
+        if genparams.get("tools"):
+            genparams["_responses_tools"] = copy.deepcopy(genparams["tools"])
+            genparams["tools"] = normalize_responses_tools_input(genparams["tools"])
         transform_genparams(genparams, 4, use_jinja) # Delegate to the chat-completions transform by re-running as format 4
         return genparams
     elif api_format==9: # Anthropic Messages API
         genparams["max_length"] = genparams.get("max_tokens", args.defaultgenamt)
+        if isinstance(genparams.get("stop_sequences"), list):
+            genparams["stop"] = list(genparams["stop_sequences"])
         sys_prompt = genparams.get("system", "")
         messages = genparams.get("messages", [])
         if sys_prompt:
@@ -5288,6 +6040,10 @@ ws ::= | " " | "\n" [ \t]{0,20}
         # Normalize Anthropic-format tool definitions to OpenAI format before delegating
         if genparams.get("tools"):
             genparams["tools"] = normalize_anthropic_tools_input(genparams["tools"])
+        # Anthropic tool_choice is an object; map auto/any/none to the OpenAI strings. {"type":"tool","name":...} works as is.
+        tool_choice = genparams.get("tool_choice")
+        if isinstance(tool_choice, dict) and tool_choice.get("type") in ("auto", "any", "none"):
+            genparams["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[tool_choice["type"]]
         transform_genparams(genparams, 4, use_jinja) # Delegate to oai chat completions
         return genparams
 
@@ -5383,12 +6139,36 @@ def get_my_epurl():
     global sslvalid
     httpsaffix = ("https" if sslvalid else "http")
     displayedport = (args.port if not args.proxy_port else args.proxy_port)
-    epurl = f"{httpsaffix}://localhost:{displayedport}"
-    if args.host!="":
-        epurl = f"{httpsaffix}://{args.host}:{displayedport}"
-    return epurl
+    endpoint_host = args.host
+    if endpoint_host == "":
+        endpoint_host = "localhost"
+    elif endpoint_host == "0.0.0.0":
+        endpoint_host = "127.0.0.1"
+    elif endpoint_host in ("::", "[::]"):
+        endpoint_host = "[::1]"
+    elif ":" in endpoint_host and not endpoint_host.startswith("["):
+        endpoint_host = f"[{endpoint_host}]"
+    return f"{httpsaffix}://{endpoint_host}:{displayedport}"
 
 proxy_reload_lock = threading.Lock()
+
+def admin_idle_timeout_expired(activity, timeout, now):
+    last_active = activity.get("last_active_timestamp")
+    return bool(timeout > 0 and last_active
+        and activity.get("load_complete")
+        and not activity.get("restart_target")
+        and not activity.get("active_requests", 0)
+        and (now - last_active).total_seconds() > timeout)
+
+def header_password_matches(headers, target_password, target_alt_password=None):
+    if not target_password:
+        return True
+    auth_header = headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return False
+    token = auth_header[len('Bearer '):].strip()
+    return token == target_password or bool(target_alt_password and token == target_alt_password)
+
 ###########################################################
 ###   A simple reverse proxy used in Kcpp Router mode   ###
 ###########################################################
@@ -5449,14 +6229,16 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
         is_chat_completions_path = (clean_path.endswith('/v1/chat/completions') or clean_path=='/chat/completions')
 
         #any requests to the following endpoints is capable of waking the server
-        wake_requests = ["/api/extra/generate/stream","/api/extra/tokencount","/api/v1/generate","/sdapi/v1/interrogate","/v1/completions","/v1/chat/completions","/v1/responses","/completions","/chat/completions","/responses","/api/extra/transcribe","/v1/audio/transcriptions","/api/extra/tts","/v1/audio/speech","/api/extra/embeddings","/v1/embeddings","/api/embed","/api/extra/music/prepare","/api/extra/music/generate","/images/generations","/v1/images/generations","/images/edits","/v1/images/edits","/sdapi/v1/txt2img","/sdapi/v1/img2img","/sdapi/v1/upscale","/api/generate", "/api/chat", "/v1/messages", "/messages"]
+        wake_requests = ["/api/extra/generate/stream","/api/extra/tokencount","/api/v1/generate","/sdapi/v1/interrogate","/v1/completions","/v1/chat/completions","/v1/responses","/completions","/chat/completions","/responses","/api/extra/transcribe","/api/extra/music/transcribe","/v1/audio/transcriptions","/api/extra/tts","/v1/audio/speech","/api/extra/embeddings","/v1/embeddings","/api/embed","/api/extra/music/prepare","/api/extra/music/generate","/images/generations","/v1/images/generations","/images/edits","/v1/images/edits","/sdapi/v1/txt2img","/sdapi/v1/img2img","/sdapi/v1/upscale","/sdcpp/v1/img_gen","/api/generate", "/api/chat", "/v1/messages", "/messages"]
         is_wake_request = clean_path in wake_requests
 
         autoswapEnabled = global_memory["autoswapmode"] is not None and global_memory["autoswapmode"]
         model_switch_pass = False
+        # The worker checks each route's access rules. Only authenticated requests may trigger a model reload here.
+        can_reload = header_password_matches(self.headers, (args.password or "").strip(), args.adminpassword)
 
         with proxy_reload_lock:
-            if is_post and (is_completions_path or is_chat_completions_path or (not autoswapEnabled and is_wake_request)):
+            if can_reload and is_post and (is_completions_path or is_chat_completions_path or (not autoswapEnabled and is_wake_request)):
                 model_name = ""
                 if body:
                     try:
@@ -5497,13 +6279,13 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
                             self.send_error(504, "KoboldCpp model swap reload timed out")
                             return
                         time.sleep(0.1)
-            if autoswapEnabled and not model_switch_pass:
+            if can_reload and autoswapEnabled and not model_switch_pass:
                 textReqs = ["/api/extra/generate/stream","/api/extra/tokencount","/api/v1/generate","/sdapi/v1/interrogate","/v1/completions","/v1/chat/completions","/v1/responses","/completions","/chat/completions","/responses","/api/generate", "/api/chat", "/v1/messages", "/messages"]
-                sttReqs = ["/api/extra/transcribe","/v1/audio/transcriptions"]
+                sttReqs = ["/api/extra/transcribe","/api/extra/music/transcribe","/v1/audio/transcriptions"]
                 ttsReqs = ["/api/extra/tts", "/v1/audio/speech"]
                 embedReqs = ["/api/extra/embeddings", "/v1/embeddings", "/api/embed"]
                 musicReqs = ["/api/extra/music/prepare","/api/extra/music/generate"]
-                imageReqs = ["/images/generations", "/v1/images/generations", "/images/edits", "/v1/images/edits", "/sdapi/v1/txt2img", "/sdapi/v1/img2img", "/sdapi/v1/upscale"] # "/sdapi/v1/sd-models", "/sdapi/v1/options", "/sdapi/v1/samplers"
+                imageReqs = ["/images/generations", "/v1/images/generations", "/images/edits", "/v1/images/edits", "/sdapi/v1/txt2img", "/sdapi/v1/img2img", "/sdapi/v1/upscale", "/sdcpp/v1/img_gen"] # "/sdapi/v1/sd-models", "/sdapi/v1/options", "/sdapi/v1/samplers"
 
                 requestedType = None
                 if any(clean_path.endswith(e) for e in textReqs):
@@ -5527,6 +6309,9 @@ class KcppProxyHandler(http.server.BaseHTTPRequestHandler):
                     and requestedType not in loadedReqTypes
                     and requestedType != global_memory["swapReqType"])
                 if swapModeChanged:
+                    # Publish activity before the requested type: the manager must
+                    # not interpret this wake-up as an already-idle loaded model.
+                    global_memory["last_active_timestamp"] = datetime.now()
                     global_memory["swapReqType"] = requestedType
 
                 if (global_memory["swapReqType"] is not None and swapModeChanged):
@@ -5818,8 +6603,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             "model": modelNameToReturn,
             "error": None,
             "metadata": {},
-            "tools": genparams.get('tools', []),
-            "tool_choice": "auto",
+            "tools": genparams.get('_responses_tools', genparams.get('tools', [])),
+            "tool_choice": genparams.get("tool_choice", "auto"),
             "background": False,
             "service_tier": "default",
             "safety_identifier": None,
@@ -5849,11 +6634,14 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         req_id_suffix = genparams.get('oai_uniqueid',1)
         chatcmpl_id = f"chatcmpl-A{req_id_suffix}"
         cmpl_id = f"cmpl-A{req_id_suffix}"
+        is_background_worker = (
+            genparams.get('genkey', '').startswith('HORDEREQ_') or
+            self.headers.get('X-KoboldCpp-Background-Worker') == 'beavernet'
+        )
 
         def run_blocking():  # api format 1=basic,2=kai,3=oai,4=oai-chat
             # flag instance as non-idle for a while
-            washordereq = genparams.get('genkey', '').startswith('HORDEREQ_')
-            if not washordereq:
+            if not is_background_worker:
                 global last_non_horde_req_time
                 last_non_horde_req_time = time.time()
 
@@ -5887,8 +6675,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             logprobsdict = parse_last_logprobs(lastlogprobs)
 
         # flag instance as non-idle for a while
-        washordereq = genparams.get('genkey', '').startswith('HORDEREQ_')
-        if not washordereq:
+        if not is_background_worker:
             global last_non_horde_req_time
             last_non_horde_req_time = time.time()
 
@@ -5909,7 +6696,8 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                         reasoningtxt = recvtxt[start_idx + len(starter):end_idx]
                         recvtxt = recvtxt[:start_idx] + recvtxt[end_idx + len(ender):]
                         break
-                    elif starter not in recvtxt and ender in recvtxt:
+                    # A shared message terminator alone does not imply reasoning.
+                    elif starter not in recvtxt and ender in recvtxt and (not pair.get('shared_end', False) or genparams.get('already_started_thinking', False)):
                         parts = recvtxt.split(ender, 1)
                         reasoningtxt = parts[0]
                         recvtxt = parts[1]
@@ -5934,13 +6722,25 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             flat.append(obj)
                     tool_calls = [normalize_tool_call_resp(obj) for obj in flat]
                     tool_calls = [tc for tc in tool_calls if isinstance(tc, dict) and isinstance(tc.get("function", None), dict) and tc["function"].get("name")]
+                named_tool_choice = genparams.get('_tool_choice_function_name')
+                if tool_calls and named_tool_choice:
+                    # The native parser knows the filtered tool list, but the permissive fallback can
+                    # still recognize a model-emitted name that was not offered. Never surface it.
+                    matching_tool_calls = []
+                    for tc in tool_calls:
+                        function = tc.get("function", {})
+                        name = function.get("name")
+                        if isinstance(name, str) and name.casefold() == named_tool_choice.casefold():
+                            function["name"] = named_tool_choice
+                            matching_tool_calls.append(tc)
+                    tool_calls = matching_tool_calls
                 if tool_calls and len(tool_calls)>0:
                     for tc in tool_calls:
                         tcarg = tc.get("function",{}).get("arguments",None)
-                        tc["id"] = f"call_{random.randint(10000, 99999)}"
+                        tc["id"] = f"call_{random.randint(1000000, 9999999)}"
                         if tcarg is not None and not isinstance(tcarg, str):
                             tc["function"]["arguments"] = json.dumps(tcarg)
-                    recvtxt = extract_toolcall_prose_prefix_content(recvtxt)
+                    recvtxt = extract_toolcall_prose_prefix_content(strip_address_headers(recvtxt))
                     currfinishreason = "tool_calls"
                     utfprint(f"\nExecute Toolcall: {json.dumps(tool_calls)}",1)
         if recvtxt:
@@ -5964,7 +6764,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             res = {"id": chatcmpl_id, "object": "chat.completion", "created": int(time.time()), "model": modelNameToReturn,
                    "usage": {"prompt_tokens": prompttokens, "completion_tokens": comptokens, "total_tokens": (prompttokens+comptokens)},
                    "choices": [{"index": 0, "message": ccmsg, "finish_reason": currfinishreason, "logprobs":logprobsdict}]}
-        elif api_format == 5:
+        elif api_format == 5: # interrogation
             res = {"caption": end_trim_to_sentence(recvtxt)}
         elif api_format == 6:
             oldprompt = genparams.get('ollamabodyprompt', "")
@@ -5980,7 +6780,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             resp_id = f"resp-A{genparams.get('oai_uniqueid', 1)}"
             output_item_id = f"msg_0{genparams.get('oai_uniqueid', 1)}"
             output_items = []
-            if recvtxt is not None:    # Add text message if there's content
+            if recvtxt:    # Add text message if there's content
                 output_items.append({
                     "type": "message",
                     "id": output_item_id,
@@ -5997,6 +6797,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             res["output"] = output_items
             res["usage"] = {"input_tokens": prompttokens, "output_tokens": comptokens, "total_tokens": prompttokens + comptokens, "input_tokens_details": {"cached_tokens": 0}, "output_tokens_details": {"reasoning_tokens": 0}}
         elif api_format == 9:  # Anthropic Format
+            anthropic_stopseq = None
             if tool_calls and len(tool_calls) > 0:
                 anthropic_reason = "tool_use"
                 content_blocks = []
@@ -6014,12 +6815,15 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             raw_args = {}
                     content_blocks.append({
                         "type": "tool_use",
-                        "id": tc.get("id", f"toolu_{random.randint(10000,99999)}"),
+                        "id": tc.get("id", f"toolu_{random.randint(1000000,9999999)}"),
                         "name": func.get("name", ""),
                         "input": raw_args,
                     })
             else:
                 anthropic_reason = "end_turn" if currfinishreason == "stop" else ("max_tokens" if currfinishreason == "length" else "stop_sequence")
+                if genout['stopreason'] == 2 and genout.get('stopseq_hit') in (genparams.get("stop_sequences") or []):
+                    anthropic_reason = "stop_sequence"
+                    anthropic_stopseq = genout['stopseq_hit']
                 content_blocks = []
                 if reasoningtxt and genparams.get('encapsulate_thinking', True):
                     content_blocks.append({"type": "thinking", "thinking": reasoningtxt})
@@ -6031,7 +6835,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "model": modelNameToReturn,
                 "content": content_blocks,
                 "stop_reason": anthropic_reason,
-                "stop_sequence": None,
+                "stop_sequence": anthropic_stopseq,
                 "usage": {"input_tokens": prompttokens, "output_tokens": comptokens}
             }
         else: #kcpp format
@@ -6051,6 +6855,70 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     async def send_oai_responses_sse_event(self, eventname, data):
         self.wfile.write(f'event: {eventname}\ndata: {data}\n\n'.encode())
+        self.wfile.flush()
+
+    def send_oai_responses_fake_stream(self, response):
+        """Emit a completed tool-capable Responses result as valid SSE events."""
+        sequence_number = 0
+        response_id = response.get("id", "")
+
+        def send_event(event_type, **payload):
+            nonlocal sequence_number
+            event = {"type": event_type, "sequence_number": sequence_number, **payload}
+            sequence_number += 1
+            self.wfile.write(f'event: {event_type}\ndata: {json.dumps(event)}\n\n'.encode())
+
+        created_response = copy.deepcopy(response)
+        created_response["status"] = "in_progress"
+        created_response["completed_at"] = None
+        created_response["output"] = []
+        created_response["usage"] = None
+        send_event("response.created", response=created_response)
+
+        for output_index, item in enumerate(response.get("output", [])):
+            added_item = copy.deepcopy(item)
+            added_item["status"] = "in_progress"
+            if item.get("type") == "message":
+                added_item["content"] = []
+            elif item.get("type") == "function_call":
+                added_item["arguments"] = ""
+            send_event("response.output_item.added", response_id=response_id,
+                       output_index=output_index, item=added_item)
+
+            if item.get("type") == "function_call":
+                arguments = item.get("arguments", "")
+                if arguments:
+                    send_event("response.function_call_arguments.delta", response_id=response_id,
+                               item_id=item.get("id", ""), output_index=output_index,
+                               delta=arguments)
+                send_event("response.function_call_arguments.done", response_id=response_id,
+                           item_id=item.get("id", ""), output_index=output_index,
+                           arguments=arguments)
+            elif item.get("type") == "message":
+                for content_index, part in enumerate(item.get("content", [])):
+                    if part.get("type") != "output_text":
+                        continue
+                    empty_part = copy.deepcopy(part)
+                    empty_part["text"] = ""
+                    send_event("response.content_part.added", response_id=response_id,
+                               item_id=item.get("id", ""), output_index=output_index,
+                               content_index=content_index, part=empty_part)
+                    text = part.get("text", "")
+                    if text:
+                        send_event("response.output_text.delta", response_id=response_id,
+                                   item_id=item.get("id", ""), output_index=output_index,
+                                   content_index=content_index, delta=text, logprobs=[])
+                    send_event("response.output_text.done", response_id=response_id,
+                               item_id=item.get("id", ""), output_index=output_index,
+                               content_index=content_index, text=text, logprobs=[])
+                    send_event("response.content_part.done", response_id=response_id,
+                               item_id=item.get("id", ""), output_index=output_index,
+                               content_index=content_index, part=part)
+
+            send_event("response.output_item.done", response_id=response_id,
+                       output_index=output_index, item=item)
+
+        send_event("response.completed", response=response)
         self.wfile.flush()
 
     async def send_anthropic_sse_event(self, eventname, data):
@@ -6091,7 +6959,10 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.flush()
         except OSError:
             self.close_connection = True
-            handle.abort_generate()
+            if genparams.get('_keep_on_disconnect', False):
+                genparams['_client_disconnected'] = True #do not reply once the kept generation finishes
+            else:
+                handle.abort_generate()
 
     async def handle_sse_stream(self, genparams, api_format):
         global friendlymodelname, currfinishreason, thinkformats, tool_call_pairs, cached_chat_template
@@ -6112,6 +6983,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         stream_content_type = 'application/x-ndjson' if api_format == 6 or api_format == 7 else 'text/event-stream'
         self.end_headers(content_type=stream_content_type)
         genparams['_sse_stream_started'] = True
+
+        # Responses tool calls need different event types, so buffer this case and
+        # emit it through send_oai_responses_fake_stream after parsing completes.
+        if api_format == 8 and using_openai_tools:
+            genparams['sync_toolcall_stream_ineligible'] = True
+            return
 
         # if tools, do not send anything else - OAI tool calls will be handled with fakestreaming!
         # only exception is if we know the exact toolcall tag to segment!
@@ -6143,9 +7020,11 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         prompttokens = 0
         incomplete_token_buffer = bytearray()
         async_sleep_short = 0.02
-        await asyncio.sleep(0.35) #anti race condition, prevent check from overtaking generate
+        await asyncio.sleep(0.05) #anti race condition, prevent check from overtaking generate
+        legacy_ready_at = time.monotonic() + 0.3 #the legacy one waits a bit longer
         batch_request_id = genparams.get('_batch_request_id', -1)
         batch_final_result = None
+        stopseq_hit = None
 
         try:
             tokenReserve = "" #keeps fully formed tokens that we cannot send out yet
@@ -6158,6 +7037,12 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short)
                     continue
                 using_batch_stream = batch_request_id >= 0
+                if not using_batch_stream:
+                    # The legacy stream uses a shared buffer that generate has to reset first.
+                    remaining = legacy_ready_at - time.monotonic()
+                    if remaining > 0:
+                        await asyncio.sleep(remaining)
+                        continue
                 streamDone = handle.batch_generate_has_finished(batch_request_id) if using_batch_stream else handle.has_finished() #exit next loop on done
                 if streamDone and api_format in (3, 4) and genparams.get('_oai_generation_pending', False):
                     await asyncio.sleep(async_sleep_short) # wait for the request's success/error result
@@ -6221,6 +7106,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     sindex = tokenStr.find(trim_str)
                                     if sindex != -1 and trim_str!="":
                                         tokenStr = tokenStr[:sindex]
+                                        stopseq_hit = trim_str
 
                             tokenStr, address_header_tail = split_address_header_tail(tokenStr, streamDone)
                             if address_header_tail:
@@ -6247,8 +7133,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             # Tool boundary detection for tool-capable chat completions.
                             # if triggered, stop real streaming, and let the buffered fakestreaming take over
                             if (api_format == 4 or api_format == 7 or api_format == 9) and using_openai_tools:
-                                tokenStr = tokenReserve + tokenStr
-                                tokenReserve = ""
+                                # Keep partial markers reserved until the next chunk completes them.
                                 if tool_segment_tag in tokenStr:
                                     if not genparams.get("sync_toolcall_potential_triggered",False):
                                         sync_potential_toolcall_splitmatch = tool_segment_tag
@@ -6301,7 +7186,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                             out1, out2 = tokenStr.split(pair["start"], 1)
                                             # Preserve text that came BEFORE the start tag
                                             if out1:
-                                                delta['content'] = out1
+                                                delta['content'] = strip_address_headers(out1)
                                             if out2:
                                                 delta['reasoning_content'] = out2
                                             # Edge Case: The end tag is ALSO in this exact same chunk (in out2)
@@ -6327,6 +7212,13 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                             else:
                                 delta['content'] = strip_address_headers(tokenStr)
 
+                            # Kobold Lite needs literal block markers removed after reasoning
+                            # parsing. Address-header regexes cannot safely match per chunk.
+                            if api_format == 2:
+                                for fmt in active_address_header_formats():
+                                    for marker in fmt.get("markers", []):
+                                        tokenStr = tokenStr.replace(marker, '')
+
                             if genparams.get("sync_toolcall_potential_triggered",False) and delta: # if sync_toolcall_potential_triggered, buffer up the impending content chunk for tools in fakestreaming, in case toolcalls fail
                                 ec = genparams.get("sync_toolcall_extra_content","")
                                 erc = genparams.get("sync_toolcall_extra_reasoning_content","")
@@ -6349,7 +7241,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     await asyncio.sleep(async_sleep_short)
                                     return
 
-                            if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                            if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                                 need_split_final_msg = False # the fake-stream path owns the final chunk
                             if need_split_final_msg: #we need to send one message without the finish reason, then send a finish reason with no msg to follow standards
                                 if api_format == 4:  # if oai chat, set format to expected openai streaming response
@@ -6370,7 +7262,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         await self.send_ollama_stream_event(event_str)
                                 elif api_format == 9:
                                     if anthropic_first_loop:
-                                        await self.send_anthropic_sse_event("message_start", json.dumps({"type":"message_start","message":{"type":"message","id":f"msg_A{req_id_suffix}","role":"assistant","model":modelNameToReturn,"usage":{"input_tokens":prompttokens,"output_tokens":0}}}))
+                                        await self.send_anthropic_sse_event("message_start", json.dumps({"type":"message_start","message":{"type":"message","id":f"msg_A{req_id_suffix}","role":"assistant","model":modelNameToReturn,"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":prompttokens,"output_tokens":0}}}))
                                         anthropic_first_loop = False
                                     reasoning = delta.get("reasoning_content", "")
                                     content = delta.get("content", "")
@@ -6421,7 +7313,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                     else:
                                         event_str = json.dumps({"model":modelNameToReturn,"created_at":created_at,"message":{"role":"assistant","content":ollama_content},"done":False})
                                     await self.send_ollama_stream_event(event_str)
-                                if streamDone:
+                                if streamDone and not genparams.get('sync_toolcall_potential_triggered', False):
                                     prompttokens = batch_final_result.prompt_tokens if using_batch_stream else handle.get_last_input_count()
                                     completion_tokens = current_token
                                     final_chunk = {"model":modelNameToReturn,"created_at":created_at,"done":True,"done_reason":currfinishreason,"total_duration":1,"load_duration":1,"prompt_eval_count":prompttokens,"prompt_eval_duration":1,"eval_count":completion_tokens,"eval_duration":1}
@@ -6484,7 +7376,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         await self.send_oai_responses_sse_event("response.completed",completed_event)
                             elif api_format == 9: # Anthropic Streaming Format
                                 if anthropic_first_loop:
-                                    await self.send_anthropic_sse_event("message_start", json.dumps({"type":"message_start","message":{"type":"message","id":f"msg_A{req_id_suffix}","role":"assistant","model":modelNameToReturn,"usage":{"input_tokens":prompttokens,"output_tokens":0}}}))
+                                    await self.send_anthropic_sse_event("message_start", json.dumps({"type":"message_start","message":{"type":"message","id":f"msg_A{req_id_suffix}","role":"assistant","model":modelNameToReturn,"content":[],"stop_reason":None,"stop_sequence":None,"usage":{"input_tokens":prompttokens,"output_tokens":0}}}))
                                     anthropic_first_loop = False
                                 if not genparams.get("sync_toolcall_potential_triggered", False) or sync_potential_toolcall_splitmatch:
                                     reasoning = delta.get("reasoning_content", "")
@@ -6506,6 +7398,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                 if streamDone and not genparams.get("sync_toolcall_potential_triggered", False):
                                     # normal end (no tool call triggered) — close any open blocks and finish
                                     anthropic_reason = "end_turn" if currfinishreason == "stop" else ("max_tokens" if currfinishreason == "length" else "stop_sequence")
+                                    anthropic_stopseq = stopseq_hit if (sr == 2 and stopseq_hit in (genparams.get("stop_sequences") or [])) else None
+                                    if anthropic_stopseq is not None:
+                                        anthropic_reason = "stop_sequence"
                                     if anthropic_thinking_block_open:
                                         await self.send_anthropic_sse_event("content_block_stop", json.dumps({"type":"content_block_stop","index":anthropic_block_index}))
                                         anthropic_thinking_block_open = False
@@ -6514,7 +7409,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                                         # edge case: stream ended with only thinking or no content at all — open a text block so we always close one
                                         await self.send_anthropic_sse_event("content_block_start", json.dumps({"type":"content_block_start","index":anthropic_block_index,"content_block":{"type":"text","text":""}}))
                                     await self.send_anthropic_sse_event("content_block_stop", json.dumps({"type":"content_block_stop","index":anthropic_block_index}))
-                                    await self.send_anthropic_sse_event("message_delta", json.dumps({"type":"message_delta","delta":{"stop_reason":anthropic_reason,"stop_sequence":None},"usage":{"input_tokens":prompttokens,"output_tokens":current_token}}))
+                                    await self.send_anthropic_sse_event("message_delta", json.dumps({"type":"message_delta","delta":{"stop_reason":anthropic_reason,"stop_sequence":anthropic_stopseq},"usage":{"input_tokens":prompttokens,"output_tokens":current_token}}))
                                     await self.send_anthropic_sse_event("message_stop", json.dumps({"type":"message_stop"}))
                             else:
                                 event_str = json.dumps({"token": tokenStr, "finish_reason":currfinishreason})
@@ -6526,7 +7421,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     await asyncio.sleep(async_sleep_short) #this should keep things responsive
 
                 if streamDone:
-                    if api_format in (4, 9) and genparams.get('sync_toolcall_potential_triggered', False):
+                    if api_format in (4, 7, 9) and genparams.get('sync_toolcall_potential_triggered', False):
                         return # finish and usage follow after the buffered tool calls are parsed
                     if api_format == 4 or api_format == 3:  # if oai chat, send last [DONE] message consistent with openai format
                         strop = genparams.get("stream_options",None)
@@ -6544,7 +7439,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         except Exception as ex:
             print("Token streaming was interrupted or aborted!")
             print(ex)
-            if batch_request_id >= 0:
+            if genparams.get('_keep_on_disconnect', False) and isinstance(ex, OSError): #client is gone, let the generation finish
+                genparams['_client_disconnected'] = True
+            elif batch_request_id >= 0:
                 handle.batch_generate_abort(batch_request_id)
             else:
                 handle.abort_generate()
@@ -6553,11 +7450,6 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             if api_format == 9:
                 genparams['_anthropic_stream_state'] = (not anthropic_first_loop, anthropic_block_index,
                                                        anthropic_thinking_block_open or anthropic_text_block_started)
-            if batch_request_id >= 0:
-                handle.batch_generate_release(batch_request_id)
-                genparams.pop('_batch_request_id', None)
-            genparams.pop('_batch_expected', None)
-            genparams.pop('_batch_fallback', None)
 
         # flush buffers, sleep a bit to make sure all data sent, and then force close the connection
         self.wfile.flush()
@@ -6602,7 +7494,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     async def handle_request(self, genparams, api_format, stream_flag):
         tasks = []
-        genparams["oai_uniqueid"] = random.randint(100000, 999999)
+        genparams["oai_uniqueid"] = random.randint(1000000, 9999999)
         for key in ('_sse_stream_started', '_sse_stream_finished', '_oai_generation_pending', '_oai_generation_error', '_anthropic_stream_state', '_client_disconnected', '_json_keepalive_started'):
             genparams.pop(key, None)
         monitor_task = None
@@ -6616,6 +7508,10 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 
         async def monitor_generation():
             await self.monitor_connection(disconnected)
+            if genparams.get('_keep_on_disconnect', False):
+                if genparams.get('_client_disconnected', False):
+                    print("\nClient disconnected, but keep_text_gen_on_disconnect is set, generation continues.")
+                return
             # Keep waiting for the generator to finish. An early abort can be
             # reset during native startup, or precede publication of a batch ID.
             while genparams.get('_client_disconnected', False) and not generate_task.done():
@@ -6645,7 +7541,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             generate_task = asyncio.create_task(run_generation())
             tasks.append(generate_task)
             monitor_task = asyncio.create_task(monitor_generation())
-            if stream_flag and api_format in (4, 7, 9) and genparams.get('using_openai_tools', False):
+            if stream_flag and api_format in (4, 7, 8, 9) and genparams.get('using_openai_tools', False):
                 tool_keepalive_task = asyncio.create_task(self.send_tool_stream_keepalives(genparams, api_format))
             elif not stream_flag and self.headers.get('X-KoboldCpp-Keepalive', '').lower() == 'true':
                 def start_keepalive():
@@ -6663,11 +7559,18 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             await asyncio.gather(*tasks)
             generate_result = generate_task.result()
             return generate_result
-        except (BrokenPipeError, ConnectionAbortedError) as cae: # attempt to abort if connection lost
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError) as cae: # attempt to abort if connection lost
             print("An ongoing connection was aborted or interrupted!")
             print(cae)
-            handle.abort_generate()
-            await asyncio.sleep(0.1) #short delay
+            if genparams.get('_keep_on_disconnect', False):
+                disconnected()
+                try:
+                    await generate_task
+                except Exception as ex:
+                    print(f"Generation failed after client disconnected: {ex}")
+            else:
+                handle.abort_generate()
+                await asyncio.sleep(0.1) #short delay
         except Exception as e:
             print(e)
             if api_format in (3, 4):
@@ -6753,24 +7656,9 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 return False
         return True
 
-    def check_header_password(self, target_password, target_alt_password=None):
-        auth_ok = True
-        if target_password and target_password !="":
-            auth_header = None
-            auth_ok = False
-            if 'Authorization' in self.headers:
-                auth_header = self.headers['Authorization']
-            elif 'authorization' in self.headers:
-                auth_header = self.headers['authorization']
-            if auth_header is not None and auth_header.startswith('Bearer '):
-                token = auth_header[len('Bearer '):].strip()
-                if token==target_password or (target_alt_password and target_alt_password!="" and token==target_alt_password):
-                    auth_ok = True
-        return auth_ok
-
     def secure_endpoint(self): #returns false if auth fails. caller should exit
         #handle password stuff
-        auth_ok = self.check_header_password(password, args.adminpassword)
+        auth_ok = header_password_matches(self.headers, password, args.adminpassword)
         if auth_ok is False:
             self.send_response(401)
             self.end_headers(content_type='application/json')
@@ -6838,7 +7726,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                 else:
                     gen_payload = {"prompt": prefix+prompt,"max_length": max_length,"temperature": temperature,"top_k": top_k,"top_p": top_p,"rep_pen": rep_pen,"ban_eos_token":ban_eos_token, "stop_sequence":stops}
                     respjson = make_url_request(f'{epurl}/api/v1/generate', gen_payload)
-                    reply = html.escape(respjson["results"][0]["text"])
+                    reply = respjson["results"][0]["text"]
                     if chatmode:
                         reply = " "+reply.strip()
                 status = "Generation Completed"
@@ -6867,30 +7755,38 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
         <input type="submit" value="Image Mode">
         </form>'''
 
+        def escape_html(value):
+            return html.escape(str(value), quote=True)
+
         bodycontent = f'''<b><u>{"Image Mode" if imgmode else ("Chat Mode" if chatmode else "Story Mode")}</u></b><br>'''
         optionscontent = ""
         if imgmode:
             randimg = f'<img src="view_image{random.randint(100, 999)}.png" width="320" width="320">'
-            bodycontent += f'''<p>Generated Image: {prompt if prompt else "None"}</p>
+            bodycontent += f'''<p>Generated Image: {escape_html(prompt) if prompt else "None"}</p>
             {randimg if prompt else ""}<br>
             <label>Image Prompt: </label><input type="text" size="40" value="" name="imgprompt">
             <input type="hidden" name="generate" value="Generate" />
             <input type="submit" value="Generate"> (Be patient)'''
         elif chatmode:
-            oldconvo = prompt.strip().replace(f"{human_name}:",f"<b>{human_name}:</b>").replace(f"{bot_name}:",f"<b>{bot_name}:</b>").replace("\n","<br>")
-            oldconvo += f'''<input type="hidden" name="human_name" value="{human_name}"><input type="hidden" name="bot_name" value="{bot_name}">'''
+            safe_human_name = escape_html(human_name)
+            safe_bot_name = escape_html(bot_name)
+            oldconvo = escape_html(prompt.strip())
+            oldconvo = oldconvo.replace(f"{safe_human_name}:", f"<b>{safe_human_name}:</b>")
+            oldconvo = oldconvo.replace(f"{safe_bot_name}:", f"<b>{safe_bot_name}:</b>")
+            oldconvo = oldconvo.replace("\n", "<br>")
+            oldconvo += f'''<input type="hidden" name="human_name" value="{safe_human_name}"><input type="hidden" name="bot_name" value="{safe_bot_name}">'''
             newconvo = '''Start a new conversation.<br>
             <label>Your Name: </label> <input type="text" size="10" value="User" name="human_name"><br>
             <label>Bot Name: </label> <input type="text" size="10" value="Assistant" name="bot_name"><br>'''
             clnprompt = prompt.replace("\n","1HdNl1")
             bodycontent += f'''<p>{newconvo if prompt=="" else oldconvo}</p>
-            <input type="hidden" name="prompt" value="{clnprompt}">
+            <input type="hidden" name="prompt" value="{escape_html(clnprompt)}">
             <label>Say: </label><input type="text" size="40" value="" name="chatmsg">
             <input type="hidden" name="generate" value="Send" />
             <input type="submit" value="Send"> (Be patient)'''
         else:
             bodycontent += f'''
-<textarea name="prompt" cols="60" rows="8" wrap="soft" placeholder="Enter Prompt Here">{prompt}</textarea><br>
+<textarea name="prompt" cols="60" rows="8" wrap="soft" placeholder="Enter Prompt Here">{escape_html(prompt)}</textarea><br>
 <input type="hidden" name="generate" value="Generate" />
 <input type="submit" value="Generate"> (Be patient)
 '''
@@ -6918,7 +7814,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
 <form action="/noscript">
 {bodycontent}
 <hr>
-<b>{status}</b><br>
+<b>{escape_html(status)}</b><br>
 <hr>
 {optionscontent}
 <input type="hidden" name="chatmode" value="{chatmode}">
@@ -6967,6 +7863,7 @@ Change Mode<br>
             return
 
         response_body = None
+        response_code = 200
         content_type = 'application/json'
         content_encoding = None
 
@@ -6977,7 +7874,45 @@ Change Mode<br>
         if clean_path!="/lcpp" and clean_path.startswith("/lcpp/"):
             clean_path = clean_path[5:] #adapt lcpp paths to the root
 
-        if clean_path in [""]: # the root url is lite
+        if clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
+            return
+
+        if clean_path == '/sdcpp/v1/capabilities':
+            response_body = json.dumps(sdcpp_capabilities()).encode()
+
+        elif clean_path == '/sdcpp/v1/model-files':
+            status = sdcpp_model_status()
+            model_name = imageName if autoswapmode and imageName is not None else friendlysdmodelname
+            files = ([{'id': 'koboldcpp-current', 'name': os.path.basename(model_name),
+                       'category': 'checkpoints', 'root': '', 'relative_path': 'koboldcpp-current'}]
+                     if status['state'] == 'ready' else [])
+            response_body = json.dumps({'files': files, 'errors': []}).encode()
+
+        elif clean_path == '/sdcpp/v1/recipes':
+            response_body = json.dumps({'recipes': [], 'errors': []}).encode()
+
+        elif clean_path == '/sdcpp/v1/models/status':
+            response_body = json.dumps(sdcpp_model_status()).encode()
+
+        elif clean_path == '/sdcpp/v1/models':
+            status = sdcpp_model_status()
+            model_name = imageName if autoswapmode and imageName is not None else friendlysdmodelname
+            data = ([{'id': 'koboldcpp-current', 'name': os.path.basename(model_name),
+                      'object': 'model', 'created': int(time.time()), 'owned_by': 'koboldcpp',
+                      'status': {'value': 'loaded'}, 'permission': [], 'root': 'koboldcpp'}]
+                    if status['state'] == 'ready' else [])
+            response_body = json.dumps({'object': 'list', 'data': data}).encode()
+
+        elif re.fullmatch(r'/sdcpp/v1/jobs/[^/]+', clean_path):
+            job_id = clean_path.rsplit('/', 1)[-1]
+            job = sdcpp_get_job(job_id)
+            if job is None:
+                response_code = 404
+                response_body = json.dumps({'error': 'Job not found', 'code': 'job_not_found'}).encode()
+            else:
+                response_body = json.dumps(job).encode()
+
+        elif clean_path in [""]: # the root url is lite
             content_type = 'text/html'
             if supports_gzip and embedded_kailite_gz is not None:
                 response_body = embedded_kailite_gz
@@ -6989,14 +7924,19 @@ Change Mode<br>
 
 
         elif clean_path in ["/noscript","noscript"]: #noscript webui
-            self.noscript_webui()
-            return
+            if password:
+                response_code = 403
+                content_type = 'text/plain'
+                response_body = b"NoScript mode is disabled when an API key is required."
+            else:
+                self.noscript_webui()
+                return
 
         elif clean_path.endswith(('/manifest.json')):
             response_body = (json.dumps({"name":"KoboldAI Lite","short_name":"KoboldAI Lite","description":"Progressive Web App for KoboldAI Lite","start_url":"./","scope":".","display":"standalone","background_color":"#303030","theme_color":"#337ab7","orientation":"portrait-primary","icons":[{"src":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAJYAAACWCAMAAAAL34HQAAAAAXNSR0IB2cksfwAAAAlwSFlzAAALEwAACxMBAJqcGAAAAJZQTFRFAAAA+3F0nlRTBAMD+9Oq9HR2DwoKHBIT+Pj3s1dY5WttlUtL8MOhMhsaSygngENC8YB+ZjY1JyEmOTI3AAAA0l5gzUlKTENIdG3SAgEBAQEAAgIBAQAAAQEBraup8KCWY1tarZqQ3tvdamOriYaG3nR0kGRf1ayUdWxto3909WRovby9x673UEp1x4R9lIfPs57jv6znVipSqwAAADJ0Uk5TAP///f////7///////7+/v/+//8G/////35O1yCv///////////+///////////////GhbwlAAAU9klEQVR4nO2ca3ejug6GT6Dg4R5wCW1zgzTckkna/v8/d17JQEhCLjNN96fRWjO7003MY1mWJdnO//73T/7JP/knD5Xn2VzX9enr7PnKQ2/zqa7PZ/8V0+x1Ti8krvkVrhk/NJ3O5/PXn2Z7nr29KiYv9IWuX37h7HVq+qGu8F/frqn1+1Cvrxg9M/KE7juOb+rTC+97Zqog1IXve3hs/np9wL8F9fYKRZnCD4LQ80Jr4pO6ht4GKh3gofDCQgt8YdKAv739xFg2UJ4fBlq913wvmEzEBbMnKs8JPL/Y15oT+h6B0bMPp3ruNOU4jpXnhfScWBOD7yIq0wJVneeW4wSQUJCRPZwLtgJNJSGoNIiV74PIn8TBIBeeFdrEk8U+t+hpkIVsY/qDJyVRiaij0hyMTiLCzSTwdHIBx4JnAzvwgv1+r6nHgzAMPTWQj7T8N+jK9EIeQX6PZu2LyIs3EzU6JyJCOyfDygut0VZAhm/Cp0zfHoml64kQxEVkPIxW4QvLJi78DxYfAwXBv8PYiEVS75shBJYDZYnQgm5fH4plLtKo4eKBtCwtFI69wTiGpEPIZDJhhDC0RrYDLEVFH4DJQ9nx5PFY5bKgDve4QjOwR5tBGdmBGYC80NqJaHrow+Thg2hmy6Xl66YM6EXggrYIyzBGQ2IHgrD4WTgwXY80wyCsRypLYY3zOFCGryz/CpYBrFCZlcM+K7RyKPYHsOrl2DBszRfCbyw/NB3COhfC0kQCkyIouHhfi/HLTez8DNZolMN5i8j3Q6B5whoeQWAZsQc3B0E3vMDK6cENed+fwSKFof/Ck74v/PwyluGLKCJv4YWa3ajw8VhTsyrH3PjIyAFG7/MDYzTMRc8FHju0UMsZ6Wew5nqqsLjjhu1gFGHFlyyehlvDEDo2f+LHsKaMNVLa4XfkeT4eqXcOYtEDRsvNfz3atp5BpQf52Oi9daT0dkXUiBvGeLl0WZbj4YDjb6koqIHjGfMrIOOG5zqWeoKZnlhct0wfx0VUWGUVUdPve7HGywap4dpjAbuRx90pFGp5xf7QaWq/Gc9bWMa4TwUstywuJgB/RgXfENVHrTNXO0hXNWaMTz4GqZEwfZtrhkjLO6N6emrN/zrWeHnaHUjGXN+iIrvysnMqGsbblnWOpQzsu1ygMgepnp6Wd2ENdYi5vjMfSVfndtVgjf8Si7hq+R0ueNGoGKZ6gnO8STWMRWC1/0c50OytL1eoSF2jmx5iPPxROL4CUf3Ru64VT56p8tHIdAovWnUOuv3hMVjwX0JvylFKrtSknmf8oGlSokl/grJpJMuyksjcg6W53cp9F1bXP/4ZTTrqTUquFgJAZfoBJVYIios0DPdP6FbCqR/Fc7Vb+n72V1hlVaOL+yJNZJLgZ1ofQ6coCpXHhebllIhcJ6isOI4ncV6S1In00BeT9Wx6abb2/EZhf4Ll7kNZlzWFtaYpTETdYVDzC5Y23hVPHORGl6xrNseS7Fg2clKb1lg3S6VK5c02iU/WacvF6/WdWGUo0rriOpfOI0a1n2JPVrGktDJ2sFLOh9XFpbJAi8l/20RVJ2hHyCRNoXqhWpNVEvn1Aes6l8KieCYp0kj1MIJQYybSbuKiYDe3Qqhr2GMgMDYDzYo5tFyCysPoRcl6QbJOo4YrTQTb1/1YTJUIUjraS6uq7SUGVq1iRuwgmRxUFy00vkZYI8bKqHciBVKWrSGpUCMALi9gD3EnFvoXZXgr9IT21pjUqpcAI7fIjoYqUuagujCGwrGANWJtZZIYSFcYNtHYPE9l4ipbrDtsK5NRRbqKMIxmJGkmkvobfdHiymE+1u+hIj7GMCqgLZvetdyn0HgSRRJIrcE3YiapCN27sdzUS1JqQ5AZ0LTGZJQVuNgm9ktOxO2Aal8D+cfrFBagaXFOMRQtDrq5TqITJDUfZSIQVtyJVfsyPZ7PbPipsgqRqADciMPBIhN5h6A1rXEdUhupNJvJo7P6o6byF6WiKu+0LTeVUg71Lam4dVHnRDWyHS4VnloXRVYOjyE1FzCA0hUmjwTUbrerdolo1CWzO2diBiqzUXKa7iRMPeJ5KCQ3b/qxwc3EtP0wP8UiV6phDG3yI7HfKRyealFF0e795eXl4/Njp7hSsb4TK41IWeQadh9fX2hAkk+Wh4qrqXHZZ2THVB4+MfpnBMeBFiCBz3M7P9RphcRcTEQCqJf394+vD27QTEVaLu8IA59cP6FPmET1+fn79+/P90hki3Vy4Apj1dBmEtIKdKQvxFZwWoEfhj6km3xmgrlcRZJ09bKLkq/fHzwknkTecU90WotEsnmihXf5xVwmnGGWduMhgngMMTYbhxbs2dkY1oUn2jhDUZE3bZX1Ik2Z/f69pjEx06i4R1tu4El2yzvqlViTvj4iGoEsbScn/AXXqYOJE9GGQh8Ly2Gxz6nYd+SheOWR0Y7HMNKjCr2tIp6kxf52kjF2fZ7NJkzzPYGd8jDCMBdH+uJ3+U5MozifH2PBWMaGbQUHa9cVVdaMIbBMjOLvj5RdfRHfTvbHpVdF3RBCaR88iqLidpO+I/Mx22KEhq+vp1iuixGmmlozipFapSuBvn58fABLj6jdNX4Q1T6/neyP3YqwWNs0h82PLx5F1d+D3ZteaMHTxwGwjtZrZBPkIcEFMNo2wtzhPm1h8buXj9Vq9blDmPOu1GXq63LMWNez6icXKjElfMvLjjr7zqOYyPV2uyUu7r/wfK5jsoc4NnmqyiQcZoyMcY6h9LCg4rPb1aoij/MLspBQEtr9omU2ze7D8llZn1+fO9FifaVy8evXyt1u15LsPYTnGimqs4iealjS5fCHKnl7KGr1iyWFaX3iv6sFjDahdrdQl6zvwYKDQCjEvVpVHVZFWPSrbVZVNHXo2RgdOPfyMwQ2cACuSkuNZbnY/jpgfXx+QWsmz6UVAPGTcxdWgMhdKXtFJslYK4zBr4YLlr/nAM/i7cbzQPCZudal4hofY8E4vthmI8L6tcKsD+07TL7EvKZerVYLDm/f+eOdAKvcU6pia545nb8N5Yq0G4+Qq+TFbryvj7FefvexECxhzbjDQUSMBW2/cxhxggW9l3mzHEJVl08J6F5B/gtKTfu2BbejtCVVu1tp+tYdWHtyceS0Pl6SIaztOsuNTYw1eHqJqjF8rCrE5UTrPtb7+yeFbWTy/OtURBpee8O2DAtLC3189/GxI/9EttXHWic1sMgxXC8QIkYNuJTseGmDRX6rxWIHodQlgttYdkA73Nyrj7TF6qlrVXkFYYnzKXiGlZLNjx0RfTU9Yif9/kKJnuCp9PvXCrB3YMWhXiU7hbUzG6we1yLxNGO0QU59EwuDSG9zTNGM4lZyDPie8uIDL//58S63iyQwjFslrtgX6zThT7+rxQcfxkKWNWRrz7dGjDW9CwsRv2kmzYcbLMSVHAKg4Z3Yrmrt1jYGaStdpFLFHztKx7C00vJYqVm+ShGo58Dyb2IhdcPKaFG6KRoXofpLXPL98xNU7xLEJe183cCyrWxRSRWtvSdN6I1QpBkHrGaY0PlmchNrrstsObbo5ACWY/XpLGma21EowR1f//rlGrexDKxhaxm9v3QfV3rbtpMJ1oqI5h6sZL8cI3jWHKHLVtdqGMlC3mm2k7J+LUeGcTPiGiMESSOlrlbeo2aOrxLT9HzPn9yLxQkSls5afX4tlX3whMQQygxtLlkdt9RVLrDCR7s+1U4s2imu+zWiFcsK78DKEElR+u0g5MraBqK01dcOoTh+1Wz7dFZ/2D4/HsVydcwFE6saZSGqCegjd9kWtGVvNgbNRUp8mqUrgVtkkUjR0CxvxbY7hobNEsf0t9psbTHzcstcnXlK2VKlCC4C8kV3Yfm1HU8myHEF1bcSZfarLdVtIBGiw9Vqnaax2sK0LTq84vclDMPAQXrOfOOiyjh8QBYLiaKk9YaVYHu378WyYmsyAZXkqD5K1xnC1NV2XaVJktK/KClO8xFiby1oT7L1SsZU6PNAR1XYzbjwqSPbNZUU8afiAID+HQEK/XHiOL7tTue6pxFW4PuFsadyBRVFkrSq67qq0opKeZHwgn0eW07IaaVoTiOxqLNJgtNNzw8dqw4FlY0W2XpdrdEnzi2gepMOKCGg8amufZeXj6kkHThIuOBWvX42ZypVIPi2+f8QE96tjpqRFEVBR5BCUiIVxujoC37Egi2VZUZRU5tC12rDsEKfyt/3YKXxZjKxoLERnxHwOiYlPnLz3OIqheklaaFdECdNVL3CD6Aws9exJi/kGgyV5e/DCgiLZYPVI6CqDw0VOhwGRY3U27aolG1GSeBcYtLaU25ScK1b46M2B61HYUFlLZpcbMd3BDZhHCsqmkyx09V8hE9nZQysvzQTyKSvQ7WnAj06xTSJY0sL2+mh8tXRRr2IC1vXj0fzacNGWRNKItCaow4gYWIRJx3yA+E9TC2YLwQdtIFDx9SLInIi3MNmVLgOeJnrefZGhRvLiLtBVP678ZLkHbXAA1R4N1QHBk8Aj2LRuTzL4g4a3XswQS5uRTVng8kUW3VtNt36YvAOT65FYgDKGpTeA0XgYebl/RNe1G47KhOH0/xBdVHaowszhPsebVptbbr1mLKhmJJRGZzwqDWn1adSKi9FfTQMPbh6mSWtby0V5lgA83qbDQwkUemOz1g0R2yKIiZxt+jyKml6QZ8pjg8Hb46XaKxLEPjc7vHU95w2QOPxizuszWZDZyyn0/P9ApgVHHzut5XMUaO0uNMXsjkv6caPiqx5t1afHsI7xBQNGf7CnLTaQ3vsGajbBIUPsLoG7gXQbrA/sQ3f7x2s467wGyiXcMKwdZ4wWfskirkU13dgZPp5c/5L8YzU6VC0PjZIXULQ3vCRwmjfVYP75FSklbivLcPC0nKAGmQ4sPT/ATtrwLpDe5u2w+oJWMImxFwS59VAnzQce31twWzjTfdZdZqboY4Q7CE5wjaMhstqueBIDy2rblieFyLEO62dBlQJ1Ly+bZHHOmna4qnQqKMJ/njOdRKztHStnSmPpcXtL+yTvmGqh54PA5tOj7FSiuED0cfqf05ZSBPcNcxx3zedCXvNvPVRtrL8gxp7r1HxLNIt/7QAPqX8cDn2zWDYbIxY61PdZOrYYrsda24hHmpeYdl0z+Vkd2U+FZW7HHumMzyjqLOW1Q7KvVCss/zoM0NVMYU1ov2vE1fPRyWXe0FVqwvKsuLWYO+F4mMO3cAZNk2armvnWJZ/vhVF6bRbmGE8hEWW8edUnHtgAeVxNBoXZg28QP1mow1kGq80iurw9ABWjmWmXWfUlHS6g/MXxKFoGQG2w1unzXpASdsFrM1gmQujmJTCtAbrCv1FpfFBIWUT8nIsSLccENJytGF1VYGhFLfFmoQDh6dmtIOuC2u4fNxrSs10WuEomO4t3ScjSGmgp8INK+43Ndy6wVWu85iLdoX15Pr+Eh9nbhy2E/q06+8Pc1EgLHzZUA8dYO97bcZCzDU/o+IQQucthaMY4Ky1ztxDjzadeSt5AMtDaoGQ0TnFOlQIjpVlTyiiP8d6fnvV9WzZj5+GogK7w0JkR7mgP4hV0GaWaFVp2VfbJGGDHzzN8gYsd3mEda76AxamGiX33qDRO5TvHBKR4RWtx7ghZV04+6Pr63LZFYiGJ03fZwVkXRewfK8f8x9hdSYyHrdv2Uyci3dt4CMkbfn05ZTLOPKkBdzEsG1Bl/182+rHC82yOh4v23cZV5TFB7hq92nZl1Mu49618FiGsPpvsR39yik8qCsjrPG+xnIWpLQtZfwMlpEHVCyo93s6imddThRZXWYkm1IQSXXG9QAsRcXJHdXxSKisffkkpbou3Qn8fuWenMb9S6z4dH7bdEjxznOnsPpXugbdCE2BurtK0Djjv8fqT25F1b7ola5eXy3ZzN7eDikR1iOytYPL+A5WP4s0EFr1LmU8z2Z/cu6a8n+ZHU3Hv8Zqo22uQtOJp29cyaA54JfL3iH0B2DRToR56ZTpH3BlT4f5+C3bitXhUUX1ndsYz90xhNbC/h4LZu7RhbLvU7VcVV1oew6a/w6LSn88+Twnt5jqu1eQ+EsBIhl5YZH/LRalFUxFX4wQPoLqf009TqfqPhVcTrDUhdtOgsMN514SAh+fI9KJ1Hm8q0cL/pDLjCJwUfGkufvbiN/sC7Sle+F5fkPX7ADR/g8F6jAFN5MP/UIBii0SydWcWPOF2b8VcPSPA1533JiKzPlE6HQnwBGPGcBGnunaZJZ6voZ5RCfxRbcvgemQsZR0MyKri7SpvUdJVVUJ1/PDQIiifHpyA/HgO/tzs9qWqaCv8qBNMxY6jJfSHQ0WdRPLdcuyoKwn5W2nNagoUvBqvtXx8JvCwFo9ZSneIfkg5GKx3WZCF/XQxZQ6MelUIm1w6qKqpJc0FxK0x1/JXaPlskjSdSLpHNwK7xRYmQZvzNQ+sOiQ1tb0yrIumvtebv14LNXhvftUeOmCz7lsTb0YxnILYNF+5gLZweFCjbuPHn85vm29EFKdodpy6D8omeBt1tVaT34Ya9GNkGxOfSzAegnL4+Nfq1Sv+ljlD2K5qeDzFVCFNzyGMMJE0PGerTzS549iPdURHyfZpmYwqCzMhm1hkka3QvTBXTe6lAz+NVa56lSh1LWQglRR1uRQy7JxWvCo6/V2tTCTLfRppsc3hf3HfpcTsPCWtvXaoyHKoAoXVJJvo6RKkoQOO1TbVYRHFkmUPR1hye9FpQNYi9VBXYUpF9vK9F11AbKfWNENQiRy20okGf4cX2AupflgLORm2w7M9c0klV7huntJ3xc1nx5kTrulmKsSa448UhYUO3yX5++xKK/lwzXNG3zEBrIkKqqVPfdFXU5drOkOVHMhkbuSJfqjvyaMj6SaQq6/yBspsxfJUznc/WcsCnKxlknZ0xTdGXrMvfgjLiTcdPahgrEzV11nZXIh1KQEIKG1uoWqFNTg6eBvCoPRbZ31glwT3e+7lMJwYpJirWY7rwFFO6s/9c1g6hvUWGWLLa3HV84hz2FZ25WbZQXf+LpwjvpB8tx8tRsC86ySp3cBzrjwDB0doun50986NyN30HioaylMV5T6D5hInp9ns7fpLarmBMOczPwnvwbvjOzWt+7N3t5eZ7P/Dqp9662hAdd/QvJP/skfyP8BnWh46M1E/qoAAAAASUVORK5CYII=","type":"image/png","sizes":"150x150"}]}).encode())
 
         elif clean_path.endswith(('/api/v1/model', '/api/latest/model')):
-            auth_ok = self.check_header_password(password, args.adminpassword)
+            auth_ok = header_password_matches(self.headers, password, args.adminpassword)
             modelNameToReturn = friendlymodelname
             if autoswapmode and textName is not None:
                 modelNameToReturn = textName
@@ -7026,7 +7966,7 @@ Change Mode<br>
 
         elif clean_path.endswith(('/api/admin/list_options')):  # used by admin to get info about a kcpp instance
             opts = []
-            if args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+            if args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
                 opts = get_current_admindir_list()
             response_body = (json.dumps(opts).encode())
 
@@ -7101,7 +8041,7 @@ Change Mode<br>
                 modelNameToReturn = textName
 
             mlist = [{"id":modelNameToReturn,"object":"model","created":int(time.time()),"owned_by":"koboldcpp","status":{"value":"loaded"},"permission":[],"root":"koboldcpp"}]
-            if args.routermode:
+            if args.routermode and self.headers.get("X-KoboldCpp-Background-Worker") != "beavernet":
                 alist = get_current_admindir_list()
                 for itm in alist:
                     mlist.append({"id":itm,"object":"model","created":int(time.time()),"owned_by":"koboldcpp","status":{"value":"loaded"},"permission":[],"root":"koboldcpp"})
@@ -7181,6 +8121,13 @@ Change Mode<br>
             response_body = (json.dumps({"status": "healthy"}).encode())
 
         #comfyui compatible
+        elif (
+            clean_path in ('/system_stats', '/object_info', '/api/models/loras', '/models/loras',
+                           '/view', '/view.png', '/api/view', '/history', '/api/history', '/ws')
+            or clean_path.endswith('/models/checkpoints')
+            or clean_path.startswith(('/view_image', '/api/history/', '/history/'))
+        ) and not self.secure_endpoint():
+            return
         elif clean_path=='/system_stats':
             response_body = (json.dumps({"system":{"os":"posix","ram_total":12345678900,"ram_free":12345678900,"comfyui_version":"v0.3.4-3-g7126ecf","python_version":"3.10.12","pytorch_version":"2.5.1","embedded_python":False,"argv":[]},"devices":[{"name":"koboldcpp","type":"cuda","index":0,"vram_total":12345678900,"vram_free":12345678900,"torch_vram_total":12345678900,"torch_vram_free":12345678900}]}).encode())
         elif clean_path=='/object_info':
@@ -7200,25 +8147,47 @@ Change Mode<br>
         elif clean_path=='/view' or clean_path=='/view.png' or clean_path=='/api/view' or clean_path.startswith('/view_image'): #emulate comfyui
             content_type = 'image/png'
             response_body = lastgeneratedcomfyimg
-        elif clean_path.startswith('/sdapi/v1/get_last.json'):
+        elif clean_path.startswith('/sdapi/v1/recovery-status'):
+            if not self.secure_endpoint():
+                return
             parsed_url = urllib.parse.urlparse(self.path)
             parsed_dict = urllib.parse.parse_qs(parsed_url.query)
             genkey = parsed_dict.get('genkey', [''])[0]
-            if genkey and genkey==lastgeneratedcachedpayloadkey and lastgeneratedcachedpayload:
-                response_body = lastgeneratedcachedpayload
-            else:
-                response_body = None
+            with image_recovery_lock:
+                if genkey and genkey == currgenimgkey:
+                    recovery_status = 'running'
+                elif genkey and genkey == lastgeneratedcachedpayloadkey and lastgeneratedcachedpayload:
+                    recovery_status = 'complete'
+                else:
+                    recovery_status = 'unknown'
+            response_body = json.dumps({"status": recovery_status}).encode()
+        elif clean_path.startswith('/sdapi/v1/get_last.json'):
+            if not self.secure_endpoint():
+                return
+            parsed_url = urllib.parse.urlparse(self.path)
+            parsed_dict = urllib.parse.parse_qs(parsed_url.query)
+            genkey = parsed_dict.get('genkey', [''])[0]
+            with image_recovery_lock:
+                if genkey and genkey==lastgeneratedcachedpayloadkey and lastgeneratedcachedpayload:
+                    response_body = lastgeneratedcachedpayload
+                else:
+                    response_body = None
         elif clean_path.startswith('/sdapi/v1/progress'):
+            if not self.secure_endpoint():
+                return
             parsed_url = urllib.parse.urlparse(self.path)
             parsed_dict = urllib.parse.parse_qs(parsed_url.query)
             genkey = parsed_dict.get('genkey', [''])[0]
             skip_current_image = parse_query_bool(parsed_dict, 'skip_current_image')
             # Only expose progress and previews for the requested active generation.
-            auth = bool(genkey and genkey==currgenimgkey)
+            with image_recovery_lock:
+                auth = bool(genkey and genkey==currgenimgkey)
             info = build_a1111_progress_response('idle')
             if auth:
                 active_info = a1111_progress_response(not skip_current_image)
-                if genkey == currgenimgkey:
+                with image_recovery_lock:
+                    still_active = genkey == currgenimgkey
+                if still_active:
                     info = active_info
             response_body = json.dumps(info).encode()
         elif clean_path=='/history' or clean_path=='/api/history' or clean_path.startswith('/api/history/') or clean_path.startswith('/history/'): #emulate comfyui
@@ -7346,7 +8315,7 @@ Change Mode<br>
             rp = f"Error: KoboldCpp HTTP Server is running, but this endpoint does not exist. Please check the URL and METHOD.<br><a href=\"/api\">[Read API documentation here]</a><br><br>Current path: {self.path}"
             self.wfile.write(rp.encode())
         else:
-            self.send_response(200)
+            self.send_response(response_code)
             self.send_header('content-length', str(len(response_body)))
             if content_encoding:
                 self.send_header('Content-Encoding', content_encoding)
@@ -7356,15 +8325,16 @@ Change Mode<br>
 
     def do_POST(self):
         global thinkformats
-        global modelbusy, batched_request_runner_count, requestsinqueue, currentusergenkey, totalgens, pendingabortkey, lastuploadedcomfyimg, lastgeneratedcomfyimg, lastgeneratedcachedpayload, lastgeneratedcachedpayloadkey, currgenimgkey, multiplayer_turn_major, multiplayer_turn_minor, multiplayer_story_data_compressed, multiplayer_dataformat, multiplayer_lastactive, net_save_slots, has_vision_support, savestate_limit, mcp_lock
+        global modelbusy, batched_request_runner_count, requestsinqueue, currentusergenkey, totalgens, pendingabortkey, lastuploadedcomfyimg, lastgeneratedcomfyimg, lastgeneratedcachedpayload, lastgeneratedcachedpayloadkey, currgenimgkey, sdcpp_current_job, sdcpp_last_job, multiplayer_turn_major, multiplayer_turn_minor, multiplayer_story_data_compressed, multiplayer_dataformat, multiplayer_lastactive, net_save_slots, has_vision_support, savestate_limit, mcp_lock, savedata_obj
         global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
         contlenstr = self.headers['content-length']
         content_length = 0
         body = None
+        max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
+        max_payload_size = 1024*1024*max_pl
         if contlenstr:
             content_length = int(contlenstr)
-            max_pl = int(args.maxrequestsize) if args.maxrequestsize else 32
-            if content_length > (1024*1024*max_pl): #payload size limit
+            if content_length > max_payload_size: #payload size limit
                 self.send_response(500)
                 self.end_headers(content_type='application/json')
                 self.wfile.write(json.dumps({"detail": {
@@ -7407,12 +8377,53 @@ Change Mode<br>
                 }}).encode())
                 return
 
+        try:
+            body = decode_request_body(body, self.headers.get('content-encoding', ''), max_payload_size)
+        except RequestBodyTooLargeError:
+            self.send_response(413)
+            self.end_headers(content_type='application/json')
+            self.wfile.write(json.dumps({"detail": {
+            "msg": f"Decompressed payload is too big. Max payload size is {max_pl}MB.",
+            "type": "bad_input",
+            }}).encode())
+            return
+        except RequestBodyEncodingError as e:
+            utfprint("Request Body Encoding Error: " + str(e))
+            response_code = 415 if str(e).startswith("Unsupported Content-Encoding:") else 400
+            self.send_response(response_code)
+            self.end_headers(content_type='application/json')
+            self.wfile.write(json.dumps({"detail": {
+            "msg": str(e),
+            "type": "bad_input",
+            }}).encode())
+            return
+
         self.path = self.path.rstrip('/')
         clean_path = self.path.split("?")[0] #for cases where we do not want query params
         response_body = None
         response_code = 200
+        if clean_path.startswith('/sdcpp/v1/') and not self.secure_endpoint():
+            return
 
-        if clean_path.endswith('/api/extra/tokencount') or clean_path.endswith('/api/extra/tokenize'):
+        cancel_match = re.fullmatch(r'/sdcpp/v1/jobs/([^/]+)/cancel', clean_path)
+        if cancel_match:
+            cancelled = sdcpp_cancel_job(cancel_match.group(1))
+            if cancelled is None:
+                response_code = 404
+                response_body = json.dumps({'error': 'Job not found', 'code': 'job_not_found'}).encode()
+            else:
+                response_body = json.dumps(cancelled).encode()
+
+        elif clean_path == '/sdcpp/v1/models/refresh':
+            response_body = json.dumps({'errors': []}).encode()
+
+        elif clean_path in ('/sdcpp/v1/models/load', '/sdcpp/v1/models/unload'):
+            status = sdcpp_model_status()
+            if clean_path.endswith('/load') and status['state'] == 'ready':
+                status['already_loaded'] = True
+            response_body = json.dumps(status).encode()
+
+        elif clean_path.endswith('/api/extra/tokencount') or clean_path.endswith('/api/extra/tokenize'):
             if not self.secure_endpoint():
                 return
             try:
@@ -7482,6 +8493,26 @@ Change Mode<br>
             else:
                 response_body = (json.dumps({"success": "false", "done":"false"}).encode())
 
+        elif clean_path.endswith('/sdapi/v1/interrupt'):
+            if not self.secure_endpoint():
+                return
+            image_genkey = ""
+            try:
+                tempbody = json.loads(body)
+                if isinstance(tempbody, dict):
+                    image_genkey = str(tempbody.get('genkey', ''))
+            except Exception:
+                pass
+            # This endpoint is handled before acquiring modelbusy, allowing an
+            # explicit UI cancellation to stop an in-flight image generation.
+            # Requiring the active genkey prevents one client from cancelling a
+            # different client's generation.
+            with image_recovery_lock:
+                image_abort_requested = bool(image_genkey and image_genkey == currgenimgkey)
+                if image_abort_requested:
+                    handle.sd_abort_generation()
+            response_body = json.dumps({"success": image_abort_requested}).encode()
+
         elif clean_path.endswith('/api/extra/generate/check'):
             if not self.secure_endpoint():
                 return
@@ -7540,13 +8571,14 @@ Change Mode<br>
         elif clean_path.endswith('/api/extra/data/list'):
             if not self.secure_endpoint():
                 return
-            if savedata_obj is None:
+            savedata = savedata_obj #writers replace the object, so keep one consistent snapshot for this request
+            if savedata is None:
                 response_body = (json.dumps([]).encode())
             else:
                 output = []
                 for i in range (net_save_slots):
-                    if str(i) in savedata_obj:
-                        output.append(savedata_obj[str(i)]["title"])
+                    if str(i) in savedata:
+                        output.append(savedata[str(i)]["title"])
                     else:
                         output.append("")
                 response_body = (json.dumps(output).encode())
@@ -7560,10 +8592,11 @@ Change Mode<br>
                 loadid = tryparseint(tempbody.get('slot', 0),0)
             except Exception:
                 loadid = -1
-            if savedata_obj is None or loadid < 0 or str(loadid) not in savedata_obj:
+            savedata = savedata_obj #writers replace the object, so keep one consistent snapshot for this request
+            if savedata is None or loadid < 0 or str(loadid) not in savedata:
                 response_body = (json.dumps({"success":False,"data":None}).encode())
             else:
-                response_body = (json.dumps({"success":True,"data":savedata_obj[str(loadid)]}).encode())
+                response_body = (json.dumps({"success":True,"data":savedata[str(loadid)]}).encode())
 
         elif clean_path.endswith('/api/extra/data/save'):
             if not self.secure_endpoint():
@@ -7582,28 +8615,41 @@ Change Mode<br>
                     storybody = incoming_story.get('data', None) #should be a compressed string
                     if slotid >= 0 and slotid < net_save_slots:  # we shall provide some fixed network save slots
                         saveneeded = False
+                        saveaccepted = True
+                        newstory = None
                         if storybody and storybody!="":
                             storybody = str(storybody)
-                            if len(storybody) > (1024*1024*10): #limit each story to 10mb
+                            if len(storybody) > (1024*1024*16): #limit each story to 16mb
+                                saveaccepted = False
                                 response_code = 400
                                 response_body = (json.dumps({"success":False, "error":"Story is too long!"}).encode())
                             else:
-                                savedata_obj[str(slotid)] = {"title":title, "format":dataformat, "data":storybody}
+                                newstory = {"title":title, "format":dataformat, "data":storybody}
                                 saveneeded = True
                         else: #erasing existing story
                             if str(slotid) in savedata_obj:
-                                savedata_obj.pop(str(slotid))
                                 saveneeded = True
                         if saveneeded:
                             if args.savedatafile and os.path.exists(os.path.abspath(args.savedatafile)):
-                                with open(os.path.abspath(args.savedatafile), 'w+', encoding='utf-8', errors='ignore') as f:
-                                    json.dump(savedata_obj, f)
+                                try:
+                                    with savedata_lock: #memory is only updated once the file was written
+                                        newdata = dict(savedata_obj)
+                                        if newstory:
+                                            newdata[str(slotid)] = newstory
+                                        else:
+                                            newdata.pop(str(slotid), None)
+                                        write_json_atomic(os.path.abspath(args.savedatafile), newdata)
+                                        savedata_obj = newdata
                                     print(f"Data was saved to slot {slotid}")
-                                response_body = (json.dumps({"success":True, "error":""}).encode())
+                                    response_body = (json.dumps({"success":True, "error":""}).encode())
+                                except OSError as e:
+                                    utfprint("Remote Save Story - Write Error: " + str(e))
+                                    response_code = 500
+                                    response_body = (json.dumps({"success":False, "error":"Failed to write SaveDataFile!"}).encode())
                             else:
                                 response_code = 400
                                 response_body = (json.dumps({"success":False, "error":"SaveDataFile is missing!"}).encode())
-                        else:
+                        elif saveaccepted:
                             response_body = (json.dumps({"success":True, "error":""}).encode())
                     else:
                         response_code = 400
@@ -7678,7 +8724,7 @@ Change Mode<br>
 
         elif clean_path.startswith(("/api/admin/reload_config")):
             resp = {"success": False}
-            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+            if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
                 targetfile = ""
                 baseconfig = ""
                 try:
@@ -7690,7 +8736,7 @@ Change Mode<br>
                     targetfile = ""
                 if targetfile and targetfile!="":
                     if targetfile=="unload_model" or targetfile=="initial_model": #special request to simply unload model or swap back top intial model
-                        print("Admin: Received request to unload model")
+                        print("Admin: Received request to unload model" if targetfile == "unload_model" else "Admin: Received request to reload initial model")
                         global_memory["restart_target"] = targetfile
                         global_memory["restart_override_base_config"] = ""
                         resp = {"success": True}
@@ -7716,7 +8762,7 @@ Change Mode<br>
             response_body = (json.dumps({"message": "Settings successfully applied"}).encode())
 
         elif clean_path=="/api/show": #ollama compatible
-            response_body = (json.dumps({"parameters":"temperature 1.0","license":"Ollama Emulation. Running on KoboldCpp","modelfile":"KoboldCpp","capabilities":["completion"],"modified_at":"2025-01-01T01:00:00.0000000+00:00","details":{},"model_info":{}}).encode())
+            response_body = (json.dumps({"parameters":"temperature 1.0","license":"Ollama Emulation. Running on KoboldCpp","modelfile":"KoboldCpp","capabilities":get_ollama_capabilities(),"modified_at":"2025-01-01T01:00:00.0000000+00:00","details":{},"model_info":{}}).encode())
 
         elif clean_path=="/mcp": #simple mcp proxy
             if not self.secure_endpoint():
@@ -7750,22 +8796,34 @@ Change Mode<br>
                         for conn in mcp_connections:
                             currtools = conn["tools"]
                             for tool in currtools:
-                                reply["result"]["tools"].append(tool)
+                                is_native_websearch = (
+                                    args.websearch and isinstance(tool, dict) and
+                                    tool.get("name", "") == KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME
+                                )
+                                if not is_native_websearch:
+                                    reply["result"]["tools"].append(tool)
+                    if args.websearch:
+                        reply["result"]["tools"].append(get_koboldcpp_websearch_mcp_tool())
                     response_body = (json.dumps(reply).encode())
                 elif method == "tools/call":
                     foundtool = False
                     callparams = tempbody.get("params",{})
                     callname = callparams.get("name","")
-                    with mcp_lock:
-                        for conn in mcp_connections:
-                            currtools = conn["tools"]
-                            currclient = conn["client"]
-                            for tool in currtools:
-                                if currclient and tool.get("name","")!="" and tool.get("name","")==callname:
-                                    foundtool = True
-                                    mcpresp = currclient.send(tempbody)
-                                    response_body = (json.dumps(mcpresp).encode())
-                                    break
+                    if args.websearch and callname == KOBOLDCPP_WEBSEARCH_MCP_TOOL_NAME:
+                        foundtool = True
+                        mcpresp = call_koboldcpp_websearch_mcp(request_id, callparams)
+                        response_body = (json.dumps(mcpresp).encode())
+                    else:
+                        with mcp_lock:
+                            for conn in mcp_connections:
+                                currtools = conn["tools"]
+                                currclient = conn["client"]
+                                for tool in currtools:
+                                    if currclient and tool.get("name","")!="" and tool.get("name","")==callname:
+                                        foundtool = True
+                                        mcpresp = currclient.send(tempbody)
+                                        response_body = (json.dumps(mcpresp).encode())
+                                        break
                     if not foundtool:
                         response_body = (json.dumps({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32602, "message": "Tool not found"}}).encode())
                 else:
@@ -7818,7 +8876,7 @@ Change Mode<br>
                 return
             ratelimitlookup[client_ip] = datetime.now()
         muint = int(args.queuelimit)
-        if muint < 2 and ((args.whispermodel and args.whispermodel!="") or (args.sdmodel and args.sdmodel!="") or (args.ttsmodel and args.ttsmodel!="") or (args.embeddingsmodel and args.embeddingsmodel!="")):
+        if muint < 2 and ((args.transcribemodel and args.transcribemodel!="") or (args.sdmodel and args.sdmodel!="") or (args.ttsmodel and args.ttsmodel!="") or (args.embeddingsmodel and args.embeddingsmodel!="")):
             muint = 2 # this prevents errors when using voice/img together with text
         if args.parallelrequests > 1 and muint <=0:
             muint = queue_concurrent_limit # required for batching
@@ -7843,6 +8901,7 @@ Change Mode<br>
             global_memory["active_requests"] = global_memory.get("active_requests", 0) + 1
 
         # handle endpoints that require mutex locking and handle actual gens
+        accepted_request = False
         try:
             sse_stream_flag = False
             api_format = 0 #1=basic,2=kai,3=oai,4=oai-chat,5=interrogate,6=ollama,7=ollamachat,8=oai-responses,9=anthropic-messages
@@ -7850,6 +8909,7 @@ Change Mode<br>
             is_comfyui_imggen = False
             is_oai_imggen = False
             is_oai_imgedit = False
+            is_sdcpp_imggen = False
             is_img_upscale = False
             is_transcribe = False
             is_tts = False
@@ -7859,10 +8919,9 @@ Change Mode<br>
             is_music_audio = False
             response_body = None
             use_jinja = args.jinja
-            global_memory["last_active_timestamp"] = datetime.now()
-            global_memory["triggered_sleeping"] = False
             if clean_path.endswith('/api/admin/check_state'):
-                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+                if global_memory and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                    accepted_request = True
                     cur_states = []
                     for sl in range(savestate_limit): #0,1,2,3
                         oldstate = handle.calc_old_state_kv(sl)
@@ -7874,7 +8933,8 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "old_states":[], "new_state_size":0, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/load_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                    accepted_request = True
                     targetslot = 0
                     try:
                         tempbody = json.loads(body)
@@ -7889,7 +8949,8 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/save_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                    accepted_request = True
                     targetslot = 0
                     try:
                         tempbody = json.loads(body)
@@ -7904,12 +8965,16 @@ Change Mode<br>
                 else:
                     response_body = (json.dumps({"success": False, "new_state_size":0, "new_tokens":0}).encode())
             elif clean_path.endswith('/api/admin/clear_state'):
-                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and self.check_header_password(args.adminpassword):
+                if global_memory and savestate_limit>0 and args.admin and args.admindir and os.path.exists(args.admindir) and header_password_matches(self.headers, args.adminpassword):
+                    accepted_request = True
                     result = handle.clear_state_kv()
                     response_body = (json.dumps({"success": result}).encode())
                 else:
                     response_body = (json.dumps({"success": False}).encode())
             elif clean_path.startswith('/api/upload/image') or clean_path.startswith("/upload/image"): #comfyui compatible
+                if not self.secure_endpoint():
+                    return
+                accepted_request = True
                 lastuploadedcomfyimg = b''
                 formdata = self.extract_formdata_from_file_upload(body)
                 if "file" in formdata and formdata["file"]:
@@ -7927,17 +8992,6 @@ Change Mode<br>
             elif clean_path.endswith('/v1/chat/completions') or clean_path=='/chat/completions':
                 api_format = 4
             elif clean_path.endswith('/sdapi/v1/interrogate'):
-                mmprojOverride = False
-                if autoswapmode and mmprojName is not None:
-                    mmprojOverride = True
-                if not mmprojOverride and not has_vision_support:
-                    self.send_response(503)
-                    self.end_headers(content_type='application/json')
-                    self.wfile.write(json.dumps({"detail": {
-                            "msg": "No Vision model loaded",
-                            "type": "service_unavailable",
-                        }}).encode())
-                    return
                 api_format = 5
             elif clean_path.endswith('/api/generate'): #ollama
                 api_format = 6
@@ -7949,16 +9003,18 @@ Change Mode<br>
                 api_format = 9
             elif clean_path.endswith('/sdapi/v1/extra-single-image') or clean_path.endswith('/sdapi/v1/upscale'):
                 is_img_upscale = True
-            elif clean_path=="/prompt" or clean_path=="/images/generations" or clean_path.endswith('/v1/images/generations') or clean_path=="/images/edits" or clean_path.endswith('/v1/images/edits') or clean_path.endswith('/sdapi/v1/txt2img') or clean_path.endswith('/sdapi/v1/img2img'):
+            elif clean_path=="/prompt" or clean_path=="/images/generations" or clean_path.endswith('/v1/images/generations') or clean_path=="/images/edits" or clean_path.endswith('/v1/images/edits') or clean_path.endswith('/sdapi/v1/txt2img') or clean_path.endswith('/sdapi/v1/img2img') or clean_path=='/sdcpp/v1/img_gen':
                 is_imggen = True
                 if clean_path=="/prompt":
                     is_comfyui_imggen = True
+                elif clean_path=='/sdcpp/v1/img_gen':
+                    is_sdcpp_imggen = True
                 elif clean_path.endswith('/v1/images/generations') or clean_path=="/images/generations":
                     is_oai_imggen = True
                 elif clean_path.endswith('/v1/images/edits') or clean_path=="/images/edits":
                     is_oai_imggen = True
                     is_oai_imgedit = True
-            elif clean_path.endswith('/api/extra/transcribe') or clean_path.endswith('/v1/audio/transcriptions') or clean_path=="/audio/transcriptions":
+            elif clean_path.endswith('/api/extra/transcribe') or clean_path.endswith('/api/extra/music/transcribe') or clean_path.endswith('/v1/audio/transcriptions') or clean_path=="/audio/transcriptions":
                 is_transcribe = True
             elif clean_path.endswith('/api/extra/tts') or clean_path.endswith('/v1/audio/speech') or clean_path=="/audio/speech" or clean_path.endswith('/tts_to_audio'):
                 is_tts = True
@@ -7976,12 +9032,20 @@ Change Mode<br>
                 self.end_headers(content_type='application/json')
                 self.wfile.write(response_body)
             elif is_imggen or is_img_upscale or is_transcribe or is_tts or is_embeddings or is_music_codes or is_music_audio or api_format > 0:
+                if not is_sdcpp_imggen and not self.secure_endpoint():
+                    return
+                accepted_request = True
                 global last_req_time
                 last_req_time = time.time()
 
-                if not is_imggen and not is_img_upscale and not clean_path.endswith('/tts_to_audio') and api_format!=5:
-                    if not self.secure_endpoint():
-                        return
+                if api_format == 5 and not has_vision_support and not (autoswapmode and mmprojName is not None):
+                    self.send_response(503)
+                    self.end_headers(content_type='application/json')
+                    self.wfile.write(json.dumps({"detail": {
+                            "msg": "No Vision model loaded",
+                            "type": "service_unavailable",
+                        }}).encode())
+                    return
 
                 genparams = None
                 try:
@@ -7989,14 +9053,11 @@ Change Mode<br>
                 except Exception:
                     genparams = None
                     if is_transcribe: #fallback handling of file uploads
-                        formdata = self.extract_formdata_from_file_upload(body)
-                        if "file" in formdata and formdata["file"]:
-                            b64wav = formdata["file"]
-                            genparams = {"audio_data":b64wav}
-                            if "prompt" in formdata and formdata["prompt"]:
-                                genparams["prompt"] = formdata["prompt"]
-                            if "language" in formdata and formdata["language"]:
-                                genparams["language"] = formdata["language"]
+                        formdata = self.extract_multipart_formdata(body)
+                        uploaded_files = formdata.get("files", {})
+                        if uploaded_files.get("file"):
+                            genparams = dict(formdata.get("fields", {}))
+                            genparams["audio_data"] = uploaded_files["file"][0]
                     elif is_oai_imgedit:
                         genparams = self.extract_oai_image_edit_formdata(body)
 
@@ -8009,6 +9070,12 @@ Change Mode<br>
                         "type": "bad_input",
                         }}).encode())
                         return
+
+                # Embedded Horde chat jobs mandate jinja
+                if is_sdcpp_imggen:
+                    genparams = sdcpp_native_to_genparams(genparams)
+                if genparams.get("is_chat_job") is True:
+                    use_jinja = True
 
                 gendefaults = gendefaults_parse_meta_field(args.gendefaults or '')
                 gen_new_keys = {k: v for k, v in gendefaults.items() if k not in genparams}
@@ -8041,7 +9108,18 @@ Change Mode<br>
                 utfprint("\nInput: " + json.dumps(printablegenparams_raw,ensure_ascii=False),1)
 
                 # transform genparams (only used for text gen) first
-                genparams = transform_genparams(genparams, api_format, use_jinja)
+                try:
+                    genparams = transform_genparams(genparams, api_format, use_jinja)
+                except CompletionPromptError as ex:
+                    genresp = json.dumps({"error": {
+                        "message": str(ex), "type": "invalid_request_error",
+                        "param": "prompt", "code": None,
+                    }}).encode()
+                    self.send_response(400)
+                    self.send_header('content-length', str(len(genresp)))
+                    self.end_headers(content_type='application/json')
+                    self.wfile.write(genresp)
+                    return
 
                 if args.debugmode >= 1:
                     printablegenparams = truncate_long_json(genparams,trunc_len)
@@ -8069,7 +9147,18 @@ Change Mode<br>
                         with batched_cond:
                             batched_request_runner_count += 1
 
-                    gendat = asyncio.run(self.handle_request(genparams, api_format, sse_stream_flag))
+                    keep_text_gen = genparams.get('kcpp_extra_args', {}).get('keep_text_gen_on_disconnect', gendefaults.get('keep_text_gen_on_disconnect'))
+                    # batched generations cannot be recovered through generate/check, so those still abort
+                    genparams['_keep_on_disconnect'] = bool(keep_text_gen is not None and tryparseint(keep_text_gen, 0) and tryparseint(args.parallelrequests, 1) <= 1)
+                    try:
+                        gendat = asyncio.run(self.handle_request(genparams, api_format, sse_stream_flag))
+                    finally:
+                        # asyncio.run also joins the generation executor, so both result readers are done.
+                        batch_request_id = genparams.pop('_batch_request_id', -1)
+                        if batch_request_id >= 0:
+                            handle.batch_generate_release(batch_request_id)
+                        genparams.pop('_batch_expected', None)
+                        genparams.pop('_batch_fallback', None)
                     if genparams.pop('_client_disconnected', False):
                         return
 
@@ -8100,6 +9189,11 @@ Change Mode<br>
                                 self.send_header('content-length', str(len(genresp)))
                                 self.end_headers(content_type='application/json')
                             self.wfile.write(genresp)
+                        elif api_format == 8 and genparams.get('using_openai_tools', False):
+                            if genparams.get('_sse_stream_finished', False):
+                                return
+                            self.send_oai_responses_fake_stream(gendat)
+                            genparams['_sse_stream_finished'] = True
                         elif (api_format == 4 or api_format == 7 or api_format == 9) and genparams.get('using_openai_tools', False): #special case, fake streaming for tool calls
                             if genparams.get('_sse_stream_finished', False):
                                 return
@@ -8119,7 +9213,7 @@ Change Mode<br>
                                     for block in gendat.get("content", []):
                                         if block.get("type") == "tool_use":
                                             toolsdata_res.append({
-                                                "id": block.get("id", f"toolu_{random.randint(10000,99999)}"),
+                                                "id": block.get("id", f"toolu_{random.randint(1000000,9999999)}"),
                                                 "type": "function",
                                                 "function": {
                                                     "name": block.get("name", ""),
@@ -8170,7 +9264,7 @@ Change Mode<br>
                                                 raw_args = json.loads(raw_args)
                                             except Exception:
                                                 raw_args = {}
-                                        tc_id = tool_call.get("id", f"toolu_{random.randint(10000,99999)}")
+                                        tc_id = tool_call.get("id", f"toolu_{random.randint(1000000,9999999)}")
                                         tc_name = func.get("name", "")
                                         # Start block with EMPTY input — the actual args come in the delta
                                         tc_block = {"type": "tool_use", "id": tc_id, "name": tc_name, "input": {}}
@@ -8358,14 +9452,15 @@ Change Mode<br>
                 elif is_imggen: #image gen
                     keepalive_started = False
                     final_write_started = False
+                    recovery_genkey = ''
+                    sdcpp_created = 0
                     try:
-                        lastgeneratedcachedpayload = b''
-                        lastgeneratedcachedpayloadkey = ''
                         send_keepalive = bool(tryparseint(genparams.get('keepalive', False), 0))
                         recovery_params = copy.deepcopy(genparams)
                         recovery_genkey = genparams.get('genkey', '')
                         recovery_model = imageName if autoswapmode and imageName is not None else friendlysdmodelname
-                        currgenimgkey = recovery_genkey
+                        with image_recovery_lock:
+                            currgenimgkey = recovery_genkey
                         if is_comfyui_imggen:
                             lastgeneratedcomfyimg = b''
                             genparams = sd_comfyui_tranform_params(genparams)
@@ -8385,8 +9480,17 @@ Change Mode<br>
                             abort_gen = None
                             send_keepalive = True
                         # Cloudflare proxy heuristic, trigger keepalive if cloudflare is detected
-                        if self.headers.get('CF-Connecting-IP'):
+                        if self.headers.get('CF-Connecting-IP') and not is_sdcpp_imggen:
                             send_keepalive = True
+                        if is_sdcpp_imggen:
+                            sdcpp_created = int(time.time() * 1000)
+                            with image_recovery_lock:
+                                sdcpp_last_job = None
+                                sdcpp_current_job = {
+                                    'id': 'job_koboldcpp', 'kind': 'img_gen', 'status': 'generating',
+                                    'created': sdcpp_created, 'started': sdcpp_created, 'completed': None,
+                                    'queue_position': 0, 'result': None, 'error': None,
+                                }
                         if send_keepalive:
                             # Close-delimited JSON works with HTTP/1.0 and HTTP/1.1.
                             # No Content-Length: the body includes periodic whitespace.
@@ -8402,14 +9506,13 @@ Change Mode<br>
                         gendatextra = gen["data_extra"]
                         genfinalframe = gen["final_frame"]
                         geninfo = json.dumps(gen["info"]) # sdapi really expects a stringified JSON
-                        currgenimgkey = ''
                         genresp = None
                         if gendat:
                             recovery_prompt = recovery_params.get('prompt', '')
                             recovery_negative_prompt = recovery_params.get('negative_prompt', '')
                             if recovery_negative_prompt:
                                 recovery_prompt = f"{recovery_prompt} ### {recovery_negative_prompt}"
-                            lastgeneratedcachedpayload = json.dumps({
+                            completed_payload = json.dumps({
                                 "images": [gendat],
                                 "parameters": recovery_params,
                                 "info": geninfo,
@@ -8419,8 +9522,41 @@ Change Mode<br>
                                 "prompt": recovery_prompt,
                                 "models": [recovery_model],
                             }).encode()
-                            lastgeneratedcachedpayloadkey = recovery_genkey
-                        if is_comfyui_imggen:
+                            # Publish the completed slot before clearing the active
+                            # slot, so recovery-status never observes a gap between
+                            # "running" and "complete" for a successful request.
+                            with image_recovery_lock:
+                                if recovery_genkey:
+                                    lastgeneratedcachedpayload = completed_payload
+                                    lastgeneratedcachedpayloadkey = recovery_genkey
+                                if currgenimgkey == recovery_genkey:
+                                    currgenimgkey = ''
+                        else:
+                            with image_recovery_lock:
+                                if currgenimgkey == recovery_genkey:
+                                    currgenimgkey = ''
+                        if is_sdcpp_imggen:
+                            completed = int(time.time() * 1000)
+                            with image_recovery_lock:
+                                cancelled = bool(sdcpp_current_job and sdcpp_current_job.get('cancel_requested'))
+                                sdcpp_last_job = {
+                                    'id': 'job_koboldcpp', 'kind': 'img_gen',
+                                    'status': 'completed' if gendat else ('cancelled' if cancelled else 'failed'),
+                                    'created': sdcpp_created, 'started': sdcpp_created,
+                                    'completed': completed, 'queue_position': 0,
+                                    'result': ({'output_format': 'png', 'images': [{'index': 0, 'b64_json': gendat}]}
+                                               if gendat else None),
+                                    'error': (None if gendat else {
+                                        'code': 'cancelled' if cancelled else 'generation_failed',
+                                        'message': 'job cancelled by client' if cancelled else 'image generation returned no result'}),
+                                }
+                                sdcpp_current_job = None
+                            genresp = json.dumps({
+                                'id': 'job_koboldcpp', 'kind': 'img_gen',
+                                'status': sdcpp_last_job['status'], 'created': sdcpp_created,
+                                'poll_url': '/sdcpp/v1/jobs/job_koboldcpp',
+                            }).encode()
+                        elif is_comfyui_imggen:
                             if gendat:
                                 lastgeneratedcomfyimg = base64.b64decode(gendat)
                             else:
@@ -8432,13 +9568,24 @@ Change Mode<br>
                         else:
                             genresp = (json.dumps({"images":[gendat],"parameters":{},"info":geninfo,"animated":genanim,"extra_data":gendatextra, "final_frame":genfinalframe}).encode())
                         if not keepalive_started:
-                            self.send_response(200)
+                            self.send_response(202 if is_sdcpp_imggen else 200)
                             self.send_header('content-length', str(len(genresp)))
                             self.end_headers(content_type='application/json')
                         final_write_started = True
                         self.wfile.write(genresp)
                     except Exception as ex:
-                        currgenimgkey = ''
+                        with image_recovery_lock:
+                            if currgenimgkey == recovery_genkey:
+                                currgenimgkey = ''
+                            if is_sdcpp_imggen:
+                                sdcpp_current_job = None
+                                sdcpp_last_job = {
+                                    'id': 'job_koboldcpp', 'kind': 'img_gen', 'status': 'failed',
+                                    'created': sdcpp_created, 'started': sdcpp_created,
+                                    'completed': int(time.time() * 1000), 'queue_position': 0,
+                                    'result': None,
+                                    'error': {'code': 'generation_failed', 'message': 'image generation failed'},
+                                }
                         if keepalive_started and not final_write_started:
                             # Headers are already committed; finish with a JSON error.
                             try:
@@ -8452,7 +9599,44 @@ Change Mode<br>
                 elif is_transcribe:
                     try:
                         global fullwhispermodelpath, has_audio_support
-                        gendat = None
+                        voice_name = genparams.get("voice", "")
+                        if not genparams.get("audio_data", "") and voice_name:
+                            voice_name = voice_name.strip() if isinstance(voice_name, str) else ""
+                            voice_ext = os.path.splitext(voice_name)[1].lower()
+                            voice_audio = voicebank.get(voice_name, "") if voice_name else ""
+                            if voice_ext not in (".wav", ".mp3", ".flac") or not voice_audio:
+                                genresp = json.dumps({"detail": {
+                                    "msg": "The selected voice is not a WAV/MP3/FLAC file loaded from the TTS voices directory.",
+                                    "type": "bad_input",
+                                }}).encode()
+                                self.send_response(400)
+                                self.send_header('content-length', str(len(genresp)))
+                                self.end_headers(content_type='application/json')
+                                self.wfile.write(genresp)
+                                return
+                            if fullwhispermodelpath == "":
+                                genresp = json.dumps({"detail": {
+                                    "msg": "An audio transcription model is not currently available to transcribe the selected voice.",
+                                    "type": "model_unavailable",
+                                }}).encode()
+                                self.send_response(503)
+                                self.send_header('content-length', str(len(genresp)))
+                                self.end_headers(content_type='application/json')
+                                self.wfile.write(genresp)
+                                return
+                            genparams["audio_data"] = voice_audio
+                        wants_timestamps = transcription_requests_timestamps(genparams)
+                        if wants_timestamps and not args.transcribealigner:
+                            genresp = json.dumps({"detail": {
+                                "msg": "Timestamp output requires --transcribealigner with a supported forced-aligner GGUF.",
+                                "type": "model_unavailable",
+                            }}).encode()
+                            self.send_response(400)
+                            self.send_header('content-length', str(len(genresp)))
+                            self.end_headers(content_type='application/json')
+                            self.wfile.write(genresp)
+                            return
+                        transcription_result = None
                         if genparams.get("audio_data","") and fullwhispermodelpath=="" and has_audio_support: #if we have no whisper model but an audio-capable projector, use that instead
                             adapter_obj = {} if chatcompl_adapter is None else chatcompl_adapter
                             user_message_start = adapter_obj.get("user_start", "### Instruction:")
@@ -8470,10 +9654,37 @@ Change Mode<br>
                                 "audio": [rawaudio]
                             }
                             temp_poll_result = generate(genparams=temp_poll)
-                            gendat = temp_poll_result['text']
+                            transcription_result = {"status": 1, "text": temp_poll_result['text']}
                         else:
-                            gendat = whisper_generate(genparams)
-                        genresp = (json.dumps({"text":gendat}).encode())
+                            transcription_result = whisper_generate_result(genparams)
+                        gendat = transcription_result.get("text", "")
+                        if wants_timestamps and transcription_result.get("family") != "qwen3_asr":
+                            genresp = json.dumps({"detail": {
+                                "msg": "Word timestamps are currently supported only by Qwen3-ASR with --transcribealigner.",
+                                "type": "unsupported_model",
+                            }}).encode()
+                            self.send_response(400)
+                            self.send_header('content-length', str(len(genresp)))
+                            self.end_headers(content_type='application/json')
+                            self.wfile.write(genresp)
+                            return
+                        if transcription_result.get("status") != 1:
+                            error_message = transcription_result.get("error", "Audio transcription failed.")
+                            genresp = json.dumps({"detail": {
+                                "msg": error_message,
+                                "type": "generation_error",
+                            }}).encode()
+                            self.send_response(500)
+                            self.send_header('content-length', str(len(genresp)))
+                            self.end_headers(content_type='application/json')
+                            self.wfile.write(genresp)
+                            return
+                        transcribe_response = {"text":gendat}
+                        if wants_timestamps:
+                            transcribe_response["words"] = transcription_result.get("words", [])
+                        if clean_path.endswith('/api/extra/music/transcribe'):
+                            transcribe_response["abc"] = gendat
+                        genresp = json.dumps(transcribe_response).encode()
                         self.send_response(200)
                         self.send_header('content-length', str(len(genresp)))
                         self.end_headers(content_type='application/json')
@@ -8565,7 +9776,10 @@ Change Mode<br>
         finally:
             time.sleep(0.05)
             with batched_cond:
-                global_memory["last_active_timestamp"] = datetime.now()
+                # Rejected requests must preserve the router's wake signal.
+                if accepted_request:
+                    global_memory["last_active_timestamp"] = datetime.now()
+                    global_memory["triggered_sleeping"] = False
                 global_memory["active_requests"] -= 1
             if is_batchable_req:
                 with batched_cond:
@@ -8587,7 +9801,7 @@ Change Mode<br>
         self.end_headers(content_type='text/html')
 
     def end_headers(self, content_type=None):
-        origin = self.headers.get('Origin')
+        origin = getattr(self, 'headers', {}).get('Origin')
         if origin:
             self.send_header('access-control-allow-origin', origin)
             self.send_header('access-control-allow-credentials', 'true')
@@ -8595,7 +9809,7 @@ Change Mode<br>
         else:
             self.send_header('access-control-allow-origin', '*')
         self.send_header('access-control-allow-methods', '*')
-        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
+        self.send_header('access-control-allow-headers', '*, Accept, Content-Type, Content-Length, Content-Encoding, Cache-Control, Accept-Encoding, X-CSRF-Token, Client-Agent, X-Fields, Content-Type, Authorization, X-Requested-With, X-HTTP-Method-Override, apikey, genkey')
         self.send_header('access-control-allow-private-network', 'true')
         self.send_header("cache-control", "no-store")
         if content_type is not None:
@@ -8987,6 +10201,7 @@ def show_gui():
         togglectxshift(1,1,1)
         togglesmartcache(1,1,1)
         togglehorde(1,1,1)
+        togglebeavernet(1,1,1)
         toggletaesd(1,1,1)
         togglesdlora(1,1,1)
         togglejinja(1,1,1)
@@ -9069,7 +10284,7 @@ def show_gui():
 
     tabs = ctk.CTkFrame(root, corner_radius = 0, width=windowwidth, height=windowheight-50)
     tabs.grid(row=0, stick="nsew")
-    tabnames= ["Quick Launch", "Hardware", "Context", "Loaded Files", "Network", "Horde Worker","Image Gen","Audio","Agent","Admin","Extra"]
+    tabnames= ["Quick Launch", "Hardware", "Context", "Loaded Files", "Network", "Online Worker","Image Gen","Audio","Agent","Admin","Extra"]
     navbuttons = {}
     navbuttonframe = ctk.CTkFrame(tabs, width=int(104), height=int(tabs.cget("height")))
     navbuttonframe.grid(row=0, column=0, padx=2,pady=2)
@@ -9084,7 +10299,7 @@ def show_gui():
     batchsize_values = ["-1","16","32","64","128","256","512","1024","2048","4096"]
     batchsize_text = ["Don't Batch","16","32","64","128","256","512","1024","2048","4096"]
     ubatchsize_text = ["Match Batch Size","16","32","64","128","256","512","1024","2048","4096"]
-    contextsize_text = ["256", "512", "1024", "2048", "3072", "4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384", "18432", "20480", "22528", "24576", "26624", "28672", "30720", "32768", "36864", "40960", "45056", "49152", "53248", "57344", "61440", "65536", "73728", "81920", "90112", "98304", "106496", "114688", "122880", "131072", "147456", "163840", "180224", "196608", "212992", "229376", "245760", "262144" ]
+    contextsize_text = ["256", "512", "1024", "2048", "3072", "4096", "5120", "6144", "7168", "8192", "9216", "10240", "11264", "12288", "13312", "14336", "15360", "16384", "18432", "20480", "22528", "24576", "26624", "28672", "30720", "32768", "36864", "40960", "45056", "49152", "53248", "57344", "61440", "65536", "73728", "81920", "90112", "98304", "106496", "114688", "122880", "131072", "147456", "163840", "180224", "196608", "212992", "229376", "245760", "262144", "294912", "327680", "360448", "393216", "425984", "458752", "491520", "524288"]
     default_contextsize_index = contextsize_text.index(str(default_maxctx))
     quantkv_text = ["f16","bf16","q8_0","q5_1","q4_0"]
 
@@ -9111,6 +10326,7 @@ def show_gui():
     nocertifymode = ctk.IntVar(value=0)
 
     lowvram_var = ctk.IntVar()
+    no_op_offload_var = ctk.IntVar()
     mmq_var = ctk.IntVar(value=1)
     quantkv_var = ctk.IntVar(value=0)
     blas_threads_var = ctk.StringVar()
@@ -9145,6 +10361,8 @@ def show_gui():
     think_effort_var = ctk.StringVar(value="default")
     moeexperts_var = ctk.StringVar(value=str(-1))
     moecpu_var = ctk.StringVar(value=str(0))
+    lazy_mode_var = ctk.StringVar(value="auto")
+    moe_cache_mib_var = ctk.StringVar(value="0")
     ffncpu_var = ctk.StringVar(value=str(0))
     defaultgenamt_var = ctk.StringVar(value=str(default_genlen))
     genlimit_var = ctk.StringVar(value=str(0))
@@ -9183,6 +10401,8 @@ def show_gui():
     horde_apikey_var = ctk.StringVar(value="")
     horde_workername_var = ctk.StringVar(value="")
     usehorde_var = ctk.IntVar()
+    beavernet_apikey_var = ctk.StringVar(value="")
+    usebeavernet_var = ctk.IntVar()
     ssl_cert_var = ctk.StringVar()
     ssl_key_var = ctk.StringVar()
     password_var = ctk.StringVar()
@@ -9190,11 +10410,13 @@ def show_gui():
     ratelimit_var = ctk.StringVar(value=str(0))
     reqtimeout_var = ctk.StringVar(value=str(default_reqtimeout))
     parallel_requests_var = ctk.StringVar(value=str(1))
+    parallel_total_context_var = ctk.StringVar(value="")
     rpcmode_var =  ctk.StringVar(value=str("disabled"))
     rpcendpoints_var = ctk.StringVar(value="")
     rpc_host_var = ctk.StringVar(value="0.0.0.0")
     rpc_port_var = ctk.StringVar(value=str(default_rpc_port))
     rpc_device_var = ctk.StringVar()
+    rpc_cache_dir_var = ctk.StringVar()
 
     sd_model_var = ctk.StringVar()
     sd_lora_var = ctk.StringVar()
@@ -9225,6 +10447,7 @@ def show_gui():
     gen_defaults_overwrite_var = ctk.IntVar(value=0)
 
     whisper_model_var = ctk.StringVar()
+    transcribe_aligner_var = ctk.StringVar()
     tts_model_var = ctk.StringVar()
     wavtokenizer_var = ctk.StringVar()
     ttsgpu_var = ctk.IntVar(value=0)
@@ -9315,6 +10538,12 @@ def show_gui():
             temp.bind("<Enter>", lambda event: show_tooltip(event, tooltiptxt))
             temp.bind("<Leave>", hide_tooltip)
         return temp
+
+    def makehyperlink(parent, text, url, row, column=0, columnspan=1):
+        link = ctk.CTkLabel(parent, text=text, text_color="#3B8ED0", font=ctk.CTkFont(underline=True), cursor="hand2")
+        link.grid(row=row, column=column, columnspan=columnspan, padx=8, pady=1, sticky="nw")
+        link.bind("<Button-1>", lambda event: LaunchWebbrowser(url, f"Could not open {url} in a browser."))
+        return link
 
     def makeslider(parent, label, options, var, row=0, width=160, height=12, set=0, tooltip=""):
         slider_row = ctk.CTkFrame(parent, fg_color="transparent")
@@ -9595,13 +10824,15 @@ def show_gui():
             filepath = model_var.get()
             sdfilepath = sd_model_var.get()
             whisperfilepath = whisper_model_var.get()
+            alignerfilepath = transcribe_aligner_var.get()
             mmprojfilepath = mmproj_var.get()
             draftmodelpath = draftmodel_var.get()
             ttsmodelpath = tts_model_var.get() if ttsgpu_var.get()==1 else ""
             embdmodelpath = embeddings_model_var.get() if embeddings_gpu_var.get()==1 else ""
             musicllmpath = musicllm_var.get()
             musicditpath = musicdiffusion_var.get()
-            extract_modelfile_params(filepath,sdfilepath,whisperfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath)
+            musicvaepath = musicvae_var.get()
+            extract_modelfile_params(filepath,sdfilepath,whisperfilepath,alignerfilepath,mmprojfilepath,draftmodelpath,ttsmodelpath,embdmodelpath,musicllmpath,musicditpath,musicvaepath)
             changed_gpulayers_estimate()
         pass
 
@@ -9885,6 +11116,7 @@ def show_gui():
         "Direct I/O": [usedirectio, "Use direct I/O when loading GGUF models. May improve cold-load times on some storage."],
         "Keep Foreground": [keepforeground, "Bring KoboldCpp to the foreground every time there is a new generation."],
         "CLI Terminal Only": [terminalonly, "Does not launch KoboldCpp HTTP server. Instead, enables KoboldCpp from the command line, accepting interactive console input and displaying responses to the terminal."],
+        "No Op offload": [no_op_offload_var, "Disable offloading host tensor operations to the GPU for GGUF models.\nModel layer and KV cache offloading are controlled separately."],
     }
 
     for idx, (name, properties) in enumerate(hardware_boxes.items()):
@@ -10032,6 +11264,9 @@ def show_gui():
     makelabelentry(context_tab, "Override KV:", override_kv_var, row=57, padx=(86), singleline=True, width=130, tooltip="Override metadata value by key. Separate multiple values with commas. Format is name=type:value. Types: int, float, bool, str")
     tenos_box,tenos_box_lbl = makelabelentry(context_tab, "Override Tensors:", override_tensors_var, row=57, padx=(334), singleline=True, width=130, tooltip="Override selected backend for specific tensors matching tensor_name_regex_pattern=buffer_type, same as in llama.cpp.", labelpadx=(230))
 
+    makelabelcombobox(context_tab, "Lazy Tensors:", lazy_mode_var, row=59, padx=100, width=90, values=["auto", "on", "off"], tooltiptxt="Load architecture-marked tensors such as Qwen PLE/ngram embeddings on demand. Auto: lazy for tensors larger than 4 GiB. On: always lazy. Off: keep resident, using more memory.")
+    makelabelentry(context_tab, "MoE Cache MiB:", moe_cache_mib_var, row=59, labelpadx=220, padx=334, width=90, singleline=True, tooltip="Experimental GPU cache for CPU-resident MoE experts. 0 disables it. Uses additional VRAM; combine with MoE CPU Layers or Autofit. Avoid Low VRAM mode. CLI: --moe-cache-mib.")
+
     # Model Tab
     model_tab = tabcontent["Loaded Files"]
 
@@ -10086,7 +11321,7 @@ def show_gui():
     makefileentry(model_tab, "MCP JSON:", "Select a mcp.json configuration file", mcpfile_var, 21,width=280,filetypes=[("MCP JSON", "*.json")],singlerow=True,tooltiptxt="Specify path to mcp.json which contains the Claude Desktop compatible MCP server config.")
     makefileentry(model_tab, "Chat Adapter:", "Select ChatCompletions Adapter File", chatcompletionsadapter_var, 24, width=184, filetypes=[("JSON Adapter", "*.json")], singlerow=True, tooltiptxt="Select an optional ChatCompletions Adapter JSON file to force custom instruct tags.")
     def pickpremadetemplate():
-        initialDir = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'kcpp_adapters')
+        initialDir = os.path.join(getdirpath(), 'kcpp_adapters')
         initialDir = initialDir if os.path.isdir(initialDir) else None
         fnam = zentk_askopenfilename(title="Pick Premade ChatCompletions Adapter",filetypes=[("JSON Adapter", "*.json")], initialdir=initialDir)
         if fnam:
@@ -10114,46 +11349,45 @@ def show_gui():
 
     makefileentry(network_tab, "SSL Cert:", "Select Unencrypted SSL cert.pem file",ssl_cert_var, 20, width=200,filetypes=[("*.pem *.crt *.key", "*.pem *.crt *.cer *.key")], singlerow=True,tooltiptxt="Select your unencrypted .pem SSL certificate file for https.\nCan be generated with OpenSSL.")
     makefileentry(network_tab, "SSL Key:", "Select Unencrypted SSL key.pem file", ssl_key_var, 22, width=200, filetypes=[("*.pem *.crt *.key", "*.pem *.key")], singlerow=True, tooltiptxt="Select your unencrypted .pem SSL key file for https.\nCan be generated with OpenSSL.")
-    makelabelentry(network_tab, "Password: ", password_var, 24, 200, padx=(100), singleline=True, tooltip="Enter a password required to use this instance.\nThis key will be required for all text endpoints.\nImage endpoints are not secured.")
+    makelabelentry(network_tab, "Password: ", password_var, 24, 200, padx=(100), singleline=True, tooltip="Require a Bearer API key for generation endpoints.\nNoScript mode is disabled when a key is set.")
 
     makelabelentry(network_tab, "Queue Limit:", queuelimit_var, row=30, width=50, padx=(120), singleline=True, tooltip="Maximum queued incoming requests.")
     makelabelentry(network_tab, "Max Req. Size (MB):", maxrequestsize_var, row=30, width=50, padx=(340), singleline=True, tooltip="Specify a max request payload size. Any requests to the server larger than this size will be dropped. Do not change if unsure.",labelpadx=210)
-    makelabelentry(network_tab, "Parallel Requests:", parallel_requests_var, row=34, width=50, padx=(120), singleline=True, tooltip="Allows multiple requests to be batched and executed in parallel. Only works for basic text generation requests. Experimental!")
+    makelabelentry(network_tab, "IP Rate Limiter (s):", ratelimit_var, row=34, width=50, padx=(120), singleline=True, tooltip="Rate limits each IP to allow a new request once per X seconds. Do not change if unsure.")
     makelabelentry(network_tab, "Request Timeout (s):", reqtimeout_var, row=34, width=50, padx=(340), singleline=True, tooltip="Timeout in seconds for HTTP requests",labelpadx=210)
-    makelabelentry(network_tab, "IP Rate Limiter (s):", ratelimit_var, row=38, width=50, padx=(120), singleline=True, tooltip="Rate limits each IP to allow a new request once per X seconds. Do not change if unsure.")
+    makelabelentry(network_tab, "Parallel Requests:", parallel_requests_var, row=38, width=50, padx=(120), singleline=True, tooltip="Allows multiple requests to be batched and executed in parallel.")
+    parallel_total_context_entry, parallel_total_context_label = makelabelentry(network_tab, "Parallel Total Context:", parallel_total_context_var, row=38, width=80, padx=(340), singleline=True, tooltip="Optional total number of shared KV cache token cells for parallel requests. Leave blank to use the normal context size. Values below the normal context size are raised to that minimum.", labelpadx=210)
 
+    def toggle_parallel_total_context(a=None,b=None,c=None):
+        try:
+            show_parallel_total_context = int(parallel_requests_var.get()) > 1
+        except (TypeError, ValueError):
+            show_parallel_total_context = False
+        if show_parallel_total_context:
+            parallel_total_context_entry.grid()
+            parallel_total_context_label.grid()
+        else:
+            parallel_total_context_entry.grid_remove()
+            parallel_total_context_label.grid_remove()
+    parallel_requests_var.trace_add("write", toggle_parallel_total_context)
+    toggle_parallel_total_context()
+
+
+    def set_rpc_widgets_visible(widgets, visible):
+        for widget in widgets:
+            widget.grid() if visible else widget.grid_remove()
 
     def togglerpcmode(a,b,c):
-        if rpcmode_var.get()=="connect":
-            rpcepbox.grid()
-            rpceplbl.grid()
-            rpchostbox.grid_remove()
-            rpchostlbl.grid_remove()
-            rpcportbox.grid_remove()
-            rpcportlbl.grid_remove()
-            rpcdevicebox.grid_remove()
-            rpcdevicelbl.grid_remove()
-            rpcdesc.configure(text="Connect to one or more remote RPC endpoints (ip:port), comma seperated")
-        elif rpcmode_var.get()=="host":
-            rpcepbox.grid_remove()
-            rpceplbl.grid_remove()
-            rpchostbox.grid()
-            rpchostlbl.grid()
-            rpcportbox.grid()
-            rpcportlbl.grid()
-            rpcdevicebox.grid()
-            rpcdevicelbl.grid()
-            rpcdesc.configure(text="Run a RPC server that others can connect to. Disables local models and API.")
-        else:
-            rpcepbox.grid_remove()
-            rpceplbl.grid_remove()
-            rpchostbox.grid_remove()
-            rpchostlbl.grid_remove()
-            rpcportbox.grid_remove()
-            rpcportlbl.grid_remove()
-            rpcdevicebox.grid_remove()
-            rpcdevicelbl.grid_remove()
-            rpcdesc.configure(text="RPC is disabled and will not be used")
+        mode = rpcmode_var.get()
+        set_rpc_widgets_visible((rpcepbox, rpceplbl), mode=="connect")
+        set_rpc_widgets_visible((rpchostbox, rpchostlbl, rpcportbox, rpcportlbl,
+                                 rpcdevicebox, rpcdevicelbl, rpccachelabel,
+                                 rpccachebox, rpccachebutton), mode=="host")
+        descriptions = {
+            "connect": "Connect to one or more remote RPC endpoints (ip:port), comma separated",
+            "host": "Run an RPC server that others can connect to. Disables local models and API.",
+        }
+        rpcdesc.configure(text=descriptions.get(mode, "RPC is disabled and will not be used"))
         update_runmode_gui()
     makelabelcombobox(network_tab, "RPC Mode:", rpcmode_var, row=40, padx=(100), width=90, command=togglerpcmode, tooltiptxt="RPC functionality to connect to remote RPC instances or host one, allowing GPUs to be shared over a network.", values=["disabled","connect","host"])
     rpcdesc = makelabel(network_tab, "RPC is disabled and will not be used", row=42)
@@ -10161,17 +11395,19 @@ def show_gui():
     rpchostbox, rpchostlbl = makelabelentry(network_tab, "RPC Host IP: ", rpc_host_var, row=46, width=150, padx=(100), singleline=True,tooltip="IP address for RPC server to listen on. Use 0.0.0.0 for all interfaces, 127.0.0.1 for localhost only.")
     rpcportbox, rpcportlbl = makelabelentry(network_tab, "RPC Host Port: ", rpc_port_var, row=46, width=100, padx=(360), singleline=True,tooltip=f"Port for RPC server to listen on. (default:{default_rpc_port})",labelpadx=260)
     rpcdevicebox, rpcdevicelbl = makelabelentry(network_tab, "RPC Devices: ", rpc_device_var, row=48, padx=(100), width=200, singleline=True,tooltip="Set specific devices to use for RPC server. Comma separated. Overrides normal RPC device choices.")
+    rpccachelabel, rpccachebox, rpccachebutton = makefileentry(network_tab, "RPC Cache:", "Select RPC tensor cache directory", rpc_cache_dir_var, row=50, width=240, singlerow=True, dialog_type=2, tooltiptxt="Optional directory for caching large weight tensors received from RPC clients. Leave blank to disable caching. Cache files are never deleted; only use this with trusted clients.")
 
 
     # Horde Tab
-    horde_tab = tabcontent["Horde Worker"]
-    makelabel(horde_tab, "Horde:", 18,0,"Settings for embedded AI Horde worker").grid(pady=10)
+    horde_tab = tabcontent["Online Worker"]
+    makelabel(horde_tab, "AI Horde Worker:", 18,0,"Settings for embedded AI Horde worker").grid(pady=10)
 
     horde_name_entry,  horde_name_label = makelabelentry(horde_tab, "Horde Model Name:", horde_name_var, 20, 180,tooltip="The model name to be displayed on the AI Horde.")
     horde_gen_entry,  horde_gen_label = makelabelentry(horde_tab, "Gen. Length:", horde_gen_var, 21, 50,tooltip="The maximum amount to generate per request that this worker will accept jobs for.")
     horde_context_entry,  horde_context_label = makelabelentry(horde_tab, "Max Context:",horde_context_var, 22, 50,tooltip="The maximum context length that this worker will accept jobs for.\nIf 0, matches main context limit.")
-    horde_apikey_entry,  horde_apikey_label = makelabelentry(horde_tab, "API Key (If Embedded Worker):",horde_apikey_var, 23, 180,tooltip="Your AI Horde API Key that you have registered.")
+    horde_apikey_entry,  horde_apikey_label = makelabelentry(horde_tab, "AI Horde API Key:",horde_apikey_var, 23, 180,tooltip="Your AI Horde API Key that you have registered.")
     horde_workername_entry,  horde_workername_label = makelabelentry(horde_tab, "Horde Worker Name:",horde_workername_var, 24, 180,tooltip="Your worker's name to be displayed.")
+    horde_signup_link = makehyperlink(horde_tab, "Register AI Horde API Key", "https://aihorde.net/register", 25, columnspan=2)
 
     def togglehorde(a,b,c):
         horde_items = zip([horde_name_entry, horde_gen_entry, horde_context_entry, horde_apikey_entry, horde_workername_entry],
@@ -10184,11 +11420,31 @@ def show_gui():
             else:
                 item.grid_remove()
                 label.grid_remove()
+        if usehorde_var.get() == 1:
+            horde_signup_link.grid()
+        else:
+            horde_signup_link.grid_remove()
         if usehorde_var.get()==1 and (horde_name_var.get()=="koboldcpp" or horde_name_var.get()=="") and model_var.get()!="":
             basefile = os.path.basename(model_var.get())
             horde_name_var.set(sanitize_string(os.path.splitext(basefile)[0]))
 
     makecheckbox(horde_tab, "Configure for Horde", usehorde_var, 19, command=togglehorde,tooltiptxt="Enable the embedded AI Horde worker.")
+
+    makelabel(horde_tab, "BeaverNet Worker:", 26,0,"Settings for embedded BeaverNet worker").grid(pady=10)
+    beavernet_apikey_entry, beavernet_apikey_label = makelabelentry(horde_tab, "BeaverNet API Key:", beavernet_apikey_var, 28, 180, tooltip="Your BeaverNet provider API key.")
+    beavernet_signup_link = makehyperlink(horde_tab, "Register BeaverNet API Key", "https://net.beaverai.org", 29, columnspan=2)
+
+    def togglebeavernet(a,b,c):
+        if usebeavernet_var.get() == 1:
+            beavernet_apikey_entry.grid()
+            beavernet_apikey_label.grid()
+            beavernet_signup_link.grid()
+        else:
+            beavernet_apikey_entry.grid_remove()
+            beavernet_apikey_label.grid_remove()
+            beavernet_signup_link.grid_remove()
+
+    makecheckbox(horde_tab, "Enable BeaverNet Worker", usebeavernet_var, 27, command=togglebeavernet, tooltiptxt="Share this KoboldCpp model through BeaverNet.")
 
     # Image Gen Tab
 
@@ -10261,22 +11517,24 @@ def show_gui():
 
     # audio tab
     audio_tab = tabcontent["Audio"]
-    makefileentry(audio_tab, "Whisper Model (Speech-To-Text):", "Select Whisper .bin Model File", whisper_model_var, 1, width=280, filetypes=[("*.bin","*.bin")], tooltiptxt="Select a Whisper .bin model file on disk to be loaded for Voice Recognition.")
+    makefileentry(audio_tab, "Transcriber:", "Select Whisper or Audio.cpp Transcription Model", whisper_model_var, 1, width=280, singlerow=True, filetypes=[("*.bin *.gguf","*.bin *.gguf")], tooltiptxt="Select a Whisper .bin or Audio.cpp ASR .gguf for speech-to-text, or a SheetSage2 .gguf for music-to-ABC transcription.")
     whisper_model_var.trace_add("write", gui_changed_modelfile)
-    makefileentry(audio_tab, "TTS Model (Text-To-Speech):", "Select TTS GGUF Model File", tts_model_var, 3, width=280, filetypes=[("*.gguf","*.gguf")], tooltiptxt="Select a TTS GGUF model file on disk to be loaded for Narration.")
+    makefileentry(audio_tab, "STT Aligner:", "Optional Qwen3 or MMS Forced Aligner GGUF", transcribe_aligner_var, 2, width=280, singlerow=True, filetypes=[("*.gguf","*.gguf")], tooltiptxt="Optional Qwen3 or MMS Forced Aligner model used for word timestamps.")
+    transcribe_aligner_var.trace_add("write", gui_changed_modelfile)
+    makefileentry(audio_tab, "TTS Model:", "Select TTS GGUF Model File", tts_model_var, 3, width=280, singlerow=True, filetypes=[("*.gguf","*.gguf")], tooltiptxt="Select a TTS GGUF model file on disk to be loaded for Narration.")
     tts_model_var.trace_add("write", gui_changed_modelfile)
     makelabelentry(audio_tab, "TTS Threads:" , tts_threads_var, 5, 50,padx=100,singleline=True,tooltip="How many threads to use during TTS generation.\nIf left blank, uses same value as threads.")
-    makelabelentry(audio_tab, "TTS Max Tokens:" , ttsmaxlen_var, 5, 50,padx=300,singleline=True,tooltip="Max allowed audiotokens to generate per TTS request.", labelpadx=190)
-    makecheckbox(audio_tab, "TTS Use GPU", ttsgpu_var, 9, 0,tooltiptxt="Uses the GPU for TTS. Currently only works on certain models (OuteTTS/Q3TTS).")
+    makelabelentry(audio_tab, "TTS Max Words:" , ttsmaxlen_var, 5, 50,padx=300,singleline=True,tooltip="Max allowed words to generate per TTS request.", labelpadx=190)
+    makecheckbox(audio_tab, "TTS Use GPU", ttsgpu_var, 9, 0,tooltiptxt="Uses the GPU for TTS on supported model architectures.")
     ttsgpu_var.trace_add("write", gui_changed_modelfile)
-    makefileentry(audio_tab, "WavTokenizer Model (Required for some models):", "Select WavTokenizer GGUF Model File", wavtokenizer_var, 11, width=280, filetypes=[("*.gguf","*.gguf")], tooltiptxt="Select a WavTokenizer GGUF model file on disk to be loaded for Narration.")
+    makefileentry(audio_tab, "TTS Extra Model (Required for some models):", "Select Auxiliary TTS GGUF Model File", wavtokenizer_var, 11, width=280, filetypes=[("*.gguf","*.gguf")], tooltiptxt="Select the WavTokenizer used by OuteTTS or the audio projector (mmproj) used by llama.cpp TTS models.")
     wavtokenizer_var.trace_add("write", gui_changed_modelfile)
     makefileentry(audio_tab, "TTS Voices Dir:", "Select directory containing voices for voice cloning", tts_dir_var, 20, width=280, singlerow=True, dialog_type=2, tooltiptxt="Select directory containing voices for voice cloning")
 
-    makefileentry(audio_tab, "MusicLLM:", "Select music LLM model (e.g acestep-5Hz-lm-0.6B)", musicllm_var, 30, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music LLM model (e.g acestep-5Hz-lm)")
+    makefileentry(audio_tab, "MusicLLM:", "Select music LLM model (ACE-Step LM or YuE2 main GGUF)", musicllm_var, 30, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select an ACE-Step LM or YuE2 main GGUF model")
     makefileentry(audio_tab, "MusicEmbeds:", "Select music embedding model (e.g Qwen3-Embedding-0.6B)", musicembeddings_var, 32, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music embedding model (e.g Qwen3-Embedding-0.6B)")
     makefileentry(audio_tab, "MusicDiffuser:", "Select music diffusion (DiT) model (e.g acestep-v15-turbo)", musicdiffusion_var, 34, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music diffusion (DiT) model (e.g acestep-v15-turbo)")
-    makefileentry(audio_tab, "MusicVAE:", "Select music VAE model", musicvae_var, 36, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select music VAE model")
+    makefileentry(audio_tab, "MusicVAE:", "Select music VAE model (including YuE2 VAE GGUF)", musicvae_var, 36, width=280, singlerow=True, dialog_type=0, tooltiptxt="Select the music VAE; YuE2 requires its VAE GGUF")
     makecheckbox(audio_tab, "Music Low VRAM", musiclowvram_var, 38, 0,tooltiptxt="Unload music models when not in use.")
 
     agent_tab = tabcontent["Agent"]
@@ -10399,6 +11657,7 @@ def show_gui():
     togglectxshift(1,1,1)
     togglesmartcache(1,1,1)
     togglehorde(1,1,1)
+    togglebeavernet(1,1,1)
     toggletaesd(1,1,1)
     togglesdlora(1,1,1)
     togglejinja(1,1,1)
@@ -10438,7 +11697,7 @@ def show_gui():
         args.nofastforward = fastforward_var.get()==0
         args.noswa = swa_var.get()==0
         args.swapadding = int(swa_padding_var.get()) if swa_padding_var.get()!="" else swa_padding_default
-        args.smartcache = (0 if smartcache_var.get()!=1 else int(smartcacheslots_var.get()))
+        args.smartcache = (0 if smartcache_var.get()!=1 else tryparseint(smartcacheslots_var.get(), savestate_limit_default))
         args.remotetunnel = remotetunnel_var.get()==1
         args.foreground = keepforeground.get()==1
         args.cli = terminalonly.get()==1
@@ -10448,6 +11707,7 @@ def show_gui():
         qkvopt = quantkv_text[quantkv_var.get()].lower() if (quantkv_var.get()>=0 and quantkv_var.get() < len(quantkv_text)) else "f16"
         args.quantkv = qkvopt
         args.lowvram = lowvram_var.get()==1
+        args.no_op_offload = no_op_offload_var.get()==1
         args.nommq = mmq_var.get()==0
         args.splitmode = splitmode_var.get() if splitmode_var.get() in splitmode_choices else splitmode_choices[0]
 
@@ -10512,16 +11772,20 @@ def show_gui():
         args.contextsize = int(contextsize_text[context_var.get()])
         if customrope_var.get()==1:
             if manualrope_var.get()==1:
-                args.ropeconfig = [float(customrope_scale.get()),float(customrope_base.get())]
+                args.ropeconfig = [tryparsefloat(customrope_scale.get(), 1.0), tryparsefloat(customrope_base.get(), 10000.0)]
                 args.overridenativecontext = 0
             else:
                 args.ropeconfig = [0.0, 10000.0]
-                args.overridenativecontext = int(customrope_nativectx.get())
+                args.overridenativecontext = tryparseint(customrope_nativectx.get(), default_native_ctx)
         else:
             args.ropeconfig = [0.0, 10000.0]
             args.overridenativecontext = 0
         args.moeexperts = int(moeexperts_var.get()) if moeexperts_var.get()!="" else -1
         args.moecpu = int(moecpu_var.get()) if moecpu_var.get()!="" else 0
+        args.lazy_mode = lazy_mode_var.get()
+        args.moe_cache_mib = int(moe_cache_mib_var.get()) if moe_cache_mib_var.get() != "" else 0
+        if not 0 <= args.moe_cache_mib <= 2147483647:
+            raise ValueError("MoE Cache MiB must be between 0 and 2147483647")
         args.ffncpu = int(ffncpu_var.get()) if ffncpu_var.get()!="" else 0
         args.defaultgenamt = int(defaultgenamt_var.get()) if defaultgenamt_var.get()!="" else default_genlen
         args.genlimit = int(genlimit_var.get()) if genlimit_var.get()!="" else 0
@@ -10587,20 +11851,24 @@ def show_gui():
         if not args.reqtimeout:
             args.reqtimeout = default_reqtimeout
         args.parallelrequests = int(parallel_requests_var.get()) if parallel_requests_var.get()!="" else 1
+        args.paralleltotalcontext = int(parallel_total_context_var.get()) if parallel_total_context_var.get()!="" else 0
 
         args.rpcmode = rpcmode_var.get() if rpcmode_var.get() else "disabled"
         args.rpchost = rpc_host_var.get() if (args.rpcmode=="host" and rpc_host_var.get()) else "0.0.0.0"
         args.rpcport = int(rpc_port_var.get()) if (args.rpcmode=="host" and rpc_port_var.get()) else default_rpc_port
         args.rpctargets = rpcendpoints_var.get() if (args.rpcmode=="connect" and rpcendpoints_var.get()) else ""
         args.rpcdevice = rpc_device_var.get() if (args.rpcmode=="host" and rpc_device_var.get()) else ""
+        args.rpccache = rpc_cache_dir_var.get() if args.rpcmode=="host" else ""
 
         if usehorde_var.get() != 0:
             args.hordemodelname = horde_name_var.get()
-            args.hordegenlen = int(horde_gen_var.get())
-            args.hordemaxctx = int(horde_context_var.get())
+            args.hordegenlen = tryparseint(horde_gen_var.get(), maxhordelen)
+            args.hordemaxctx = tryparseint(horde_context_var.get(), maxhordectx)
             if horde_apikey_var.get()!="" and horde_workername_var.get()!="":
                 args.hordekey = horde_apikey_var.get()
                 args.hordeworkername = horde_workername_var.get()
+
+        args.beavernetkey = beavernet_apikey_var.get() if usebeavernet_var.get() != 0 else ""
 
         args.sdmodel = sd_model_var.get() if sd_model_var.get() != "" else ""
         args.sdflashattention = True if sd_flash_attention_var.get()==1 else False
@@ -10609,8 +11877,8 @@ def show_gui():
         args.sdclipdevice = sd_resolve_device(sd_clip_device_var.get())
         args.sdthreads = (0 if sd_threads_var.get()=="" else int(sd_threads_var.get()))
         args.sdvramlimit = (0 if sd_vram_limit_var.get()=="" else int(sd_vram_limit_var.get()))
-        args.sdclamped = (0 if int(sd_clamped_var.get())<=0 else int(sd_clamped_var.get()))
-        args.sdclampedsoft = (0 if int(sd_clamped_soft_var.get())<=0 else int(sd_clamped_soft_var.get()))
+        args.sdclamped = max(0, tryparseint(sd_clamped_var.get(), 0))
+        args.sdclampedsoft = max(0, tryparseint(sd_clamped_soft_var.get(), 0))
         args.sdtiledvae = (default_vae_tile_threshold if sd_tiled_vae_var.get()=="" else int(sd_tiled_vae_var.get()))
         if sd_vaeauto_var.get()==1:
             args.sdvaeauto = True
@@ -10635,7 +11903,8 @@ def show_gui():
         args.gendefaults = gen_defaults_var.get()  if gen_defaults_var.get() != "" else ""
         args.reasoningeffort = "default" # already incorporated into the editable generation defaults
         args.gendefaultsoverwrite = (gen_defaults_overwrite_var.get()==1)
-        args.whispermodel = whisper_model_var.get() if whisper_model_var.get() != "" else ""
+        args.transcribemodel = whisper_model_var.get() if whisper_model_var.get() != "" else ""
+        args.transcribealigner = transcribe_aligner_var.get() if transcribe_aligner_var.get() != "" else ""
         args.embeddingsmodel = embeddings_model_var.get()  if embeddings_model_var.get() != "" else ""
         args.embeddingsmaxctx = (0 if embeddings_ctx_var.get()=="" else int(embeddings_ctx_var.get()))
         args.embeddingsgpu = (embeddings_gpu_var.get()==1)
@@ -10700,6 +11969,7 @@ def show_gui():
         nocertifymode.set(1 if "nocertify" in mydict and mydict["nocertify"] else 0)
         nomodel.set(1 if "nomodel" in mydict and mydict["nomodel"] else 0)
         lowvram_var.set(1 if "lowvram" in mydict and mydict["lowvram"] else 0)
+        no_op_offload_var.set(1 if mydict.get("no_op_offload", False) else 0)
         if "quantkv" in mydict:
             qkvstr = str(mydict["quantkv"]).lower()
             qkvval = 0
@@ -10810,6 +12080,8 @@ def show_gui():
             moeexperts_var.set(mydict["moeexperts"])
         if "moecpu" in mydict and mydict["moecpu"]:
             moecpu_var.set(mydict["moecpu"])
+        lazy_mode_var.set(mydict.get("lazy_mode", "auto"))
+        moe_cache_mib_var.set(str(mydict.get("moe_cache_mib", 0)))
         if "ffncpu" in mydict and mydict["ffncpu"]:
             ffncpu_var.set(mydict["ffncpu"])
         if "defaultgenamt" in mydict and mydict["defaultgenamt"]:
@@ -10904,6 +12176,7 @@ def show_gui():
         websearch_var.set(mydict["websearch"] if ("websearch" in mydict) else 0)
         download_dir_var.set(mydict["downloaddir"] if ("downloaddir" in mydict and mydict["downloaddir"]) else "")
         parallel_requests_var.set(mydict["parallelrequests"] if ("parallelrequests" in mydict and mydict["parallelrequests"]>1) else 1)
+        parallel_total_context_var.set(mydict["paralleltotalcontext"] if ("paralleltotalcontext" in mydict and mydict["paralleltotalcontext"]>0) else "")
 
         horde_name_var.set(mydict["hordemodelname"] if ("hordemodelname" in mydict and mydict["hordemodelname"]) else "koboldcpp")
         horde_context_var.set(mydict["hordemaxctx"] if ("hordemaxctx" in mydict and mydict["hordemaxctx"]) else maxhordectx)
@@ -10911,6 +12184,8 @@ def show_gui():
         horde_apikey_var.set(mydict["hordekey"] if ("hordekey" in mydict and mydict["hordekey"]) else "")
         horde_workername_var.set(mydict["hordeworkername"] if ("hordeworkername" in mydict and mydict["hordeworkername"]) else "")
         usehorde_var.set(1 if ("hordekey" in mydict and mydict["hordekey"]) else 0)
+        beavernet_apikey_var.set(mydict["beavernetkey"] if ("beavernetkey" in mydict and mydict["beavernetkey"]) else "")
+        usebeavernet_var.set(1 if ("beavernetkey" in mydict and mydict["beavernetkey"]) else 0)
         maxrequestsize_var.set(mydict["maxrequestsize"] if ("maxrequestsize" in mydict and mydict["maxrequestsize"]) else 32)
         ratelimit_var.set(mydict["ratelimit"] if ("ratelimit" in mydict and mydict["ratelimit"]) else 0)
         reqtimeout_var.set(mydict["reqtimeout"] if ("reqtimeout" in mydict and mydict["reqtimeout"]) else 0)
@@ -10919,6 +12194,7 @@ def show_gui():
         rpc_port_var.set(mydict["rpcport"] if ("rpcport" in mydict and mydict["rpcport"]) else str(default_rpc_port))
         rpcendpoints_var.set(mydict["rpctargets"] if ("rpctargets" in mydict and mydict["rpctargets"]) else "")
         rpc_device_var.set(mydict["rpcdevice"] if ("rpcdevice" in mydict and mydict["rpcdevice"]) else "")
+        rpc_cache_dir_var.set(mydict["rpccache"] if ("rpccache" in mydict and mydict["rpccache"]) else "")
 
         sd_model_var.set(mydict["sdmodel"] if ("sdmodel" in mydict and mydict["sdmodel"]) else "")
         sd_clamped_var.set(int(mydict["sdclamped"]) if ("sdclamped" in mydict and mydict["sdclamped"]) else 0)
@@ -10955,7 +12231,8 @@ def show_gui():
         gen_defaults_var.set(gendefaults)
         gen_defaults_overwrite_var.set(1 if "gendefaultsoverwrite" in mydict and mydict["gendefaultsoverwrite"] else 0)
 
-        whisper_model_var.set(mydict["whispermodel"] if ("whispermodel" in mydict and mydict["whispermodel"]) else "")
+        whisper_model_var.set(mydict["transcribemodel"] if ("transcribemodel" in mydict and mydict["transcribemodel"]) else "")
+        transcribe_aligner_var.set(mydict["transcribealigner"] if ("transcribealigner" in mydict and mydict["transcribealigner"]) else "")
 
         tts_threads_var.set(str(mydict["ttsthreads"]) if ("ttsthreads" in mydict and mydict["ttsthreads"]) else str(default_threads))
         tts_model_var.set(mydict["ttsmodel"] if ("ttsmodel" in mydict and mydict["ttsmodel"]) else "")
@@ -11188,14 +12465,15 @@ def show_gui_yesnobox(title,message,icon='error'):
 def print_with_time(txt):
     print(f"{datetime.now().strftime('[%H:%M:%S]')} " + txt, flush=True)
 
-def make_url_request(url, data, method='POST', headers={}, timeout=600):
+def make_url_request(url, data, method='POST', headers={}, timeout=600, error_info=None):
+    #error_info, when given, receives the http status and the json body's return code of a refused request
     global nocertify
     try:
         request = None
         ssl_cert_dir = os.environ.get('SSL_CERT_DIR')
         if not ssl_cert_dir and not nocertify and os.name != 'nt':
             os.environ['SSL_CERT_DIR'] = '/etc/ssl/certs'
-        if method=='POST':
+        if data is not None:
             json_payload = json.dumps(data).encode('utf-8')
             request = urllib.request.Request(url, data=json_payload, headers=headers, method=method)
             request.add_header('content-type', 'application/json')
@@ -11203,23 +12481,663 @@ def make_url_request(url, data, method='POST', headers={}, timeout=600):
             request = urllib.request.Request(url, headers=headers, method=method)
         response_data = ""
         with urllib.request.urlopen(request,timeout=timeout) as response:
+            if error_info is not None:
+                error_info["status"] = response.status
             content_type = response.headers.get('Content-Type', '')
             response_data = response.read()
             if 'audio/wav' in content_type:
                 return response_data #raw binary
+            elif not response_data:
+                return True #successful response with no body, e.g. HTTP 204
             else:
                 json_response = json.loads(response_data.decode('utf-8',"ignore"))
                 return json_response
     except urllib.error.HTTPError as e:
+        errmsg = ""
+        if error_info is not None:
+            error_info["status"] = e.code
         try:
             errmsg = e.read().decode('utf-8',"ignore")
             print_with_time(f"Error: {e} - {errmsg}")
         except Exception as e:
             print_with_time(f"Error: {e}")
+        if error_info is not None:
+            try:
+                error_info["rc"] = json.loads(errmsg).get("rc")
+            except Exception:
+                pass
         return None
     except Exception as e:
         print_with_time(f"Error: {e} - {response_data}")
         return None
+
+
+class _BeaverNetWebSocketClosed(Exception):
+    def __init__(self, code=None, reason=""):
+        super().__init__(reason)
+        self.code = code
+        self.reason = reason
+
+
+_BEAVERNET_API_URL = "https://net.beaverai.org/v1"
+_BEAVERNET_INITIAL_MAX_FRAME_SIZE = 2 * 1024 * 1024
+_BEAVERNET_BODY_FRAME_OVERHEAD = 65  # One length byte and up to 64 request-id bytes.
+
+
+class _BeaverNetWebSocket:
+    """Small WebSocket client for the embedded BeaverNet worker."""
+
+    def __init__(self, url, max_frame_size):
+        target = urllib.parse.urlsplit(url)
+        if target.scheme != "wss" or not target.hostname:
+            raise ValueError("BeaverNet worker URL must use wss://")
+        port = target.port or 443
+        raw_socket = socket.create_connection((target.hostname, port), timeout=15)
+        try:
+            self.socket = ssl.create_default_context().wrap_socket(raw_socket, server_hostname=target.hostname)
+        except Exception:
+            raw_socket.close()
+            raise
+        self.socket.settimeout(45)
+        self.send_lock = threading.Lock()
+        self.buffer = bytearray()
+        self.closed = False
+        self.max_frame_size = max_frame_size
+
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        path = target.path or "/"
+        if target.query:
+            path += "?" + target.query
+        host = target.netloc
+        request = (
+            f"GET {path} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            "Sec-WebSocket-Protocol: beavernet-agent.1\r\n\r\n"
+        )
+        self.socket.sendall(request.encode("ascii"))
+        response = self._read_headers()
+        lines = response.decode("iso-8859-1").split("\r\n")
+        if not lines or " 101 " not in lines[0]:
+            self.abort()
+            raise ConnectionError(f"WebSocket upgrade failed: {lines[0] if lines else 'no response'}")
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        expected = base64.b64encode(hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+        if headers.get("sec-websocket-accept") != expected or headers.get("sec-websocket-protocol") != "beavernet-agent.1":
+            self.abort()
+            raise ConnectionError("BeaverNet returned an invalid WebSocket handshake")
+
+    def _read_headers(self):
+        while b"\r\n\r\n" not in self.buffer:
+            chunk = self.socket.recv(4096)
+            if not chunk:
+                raise ConnectionError("Connection closed during WebSocket upgrade")
+            self.buffer.extend(chunk)
+            if len(self.buffer) > 32768:
+                raise ConnectionError("WebSocket upgrade headers are too large")
+        at = self.buffer.index(b"\r\n\r\n") + 4
+        headers = bytes(self.buffer[:at])
+        del self.buffer[:at]
+        return headers
+
+    def _recv_exact(self, amount):
+        while len(self.buffer) < amount:
+            chunk = self.socket.recv(max(4096, amount - len(self.buffer)))
+            if not chunk:
+                raise _BeaverNetWebSocketClosed()
+            self.buffer.extend(chunk)
+        data = bytes(self.buffer[:amount])
+        del self.buffer[:amount]
+        return data
+
+    def _recv_frame(self):
+        first, second = self._recv_exact(2)
+        if first & 0x70:
+            raise ConnectionError("Unsupported WebSocket extension data")
+        final = bool(first & 0x80)
+        opcode = first & 0x0f
+        masked = bool(second & 0x80)
+        length = second & 0x7f
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        if length > self.max_frame_size:
+            raise ConnectionError("BeaverNet WebSocket frame is too large")
+        mask = self._recv_exact(4) if masked else None
+        payload = self._recv_exact(length)
+        if mask:
+            payload = bytes(value ^ mask[index & 3] for index, value in enumerate(payload))
+        return final, opcode, payload
+
+    def recv_message(self):
+        message_opcode = None
+        chunks = []
+        while True:
+            final, opcode, payload = self._recv_frame()
+            if opcode == 0x8:
+                code = struct.unpack("!H", payload[:2])[0] if len(payload) >= 2 else None
+                reason = payload[2:].decode("utf-8", "replace") if len(payload) > 2 else ""
+                try:
+                    self.send_frame(0x8, payload[:125])
+                except Exception:
+                    pass
+                raise _BeaverNetWebSocketClosed(code, reason)
+            if opcode == 0x9:
+                self.send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x2):
+                if message_opcode is not None:
+                    raise ConnectionError("Unexpected WebSocket data frame")
+                message_opcode = opcode
+                chunks = [payload]
+            elif opcode == 0x0:
+                if message_opcode is None:
+                    raise ConnectionError("Unexpected WebSocket continuation frame")
+                chunks.append(payload)
+            else:
+                raise ConnectionError("Unsupported WebSocket frame")
+            if final:
+                return message_opcode, b"".join(chunks)
+
+    def send_frame(self, opcode, payload=b""):
+        if isinstance(payload, str):
+            payload = payload.encode("utf-8")
+        mask = os.urandom(4)
+        length = len(payload)
+        if length < 126:
+            header = bytes((0x80 | opcode, 0x80 | length))
+        elif length <= 0xffff:
+            header = bytes((0x80 | opcode, 0x80 | 126)) + struct.pack("!H", length)
+        else:
+            header = bytes((0x80 | opcode, 0x80 | 127)) + struct.pack("!Q", length)
+        masked = bytes(value ^ mask[index & 3] for index, value in enumerate(payload))
+        with self.send_lock:
+            if self.closed:
+                raise _BeaverNetWebSocketClosed()
+            self.socket.sendall(header + mask + masked)
+
+    def send_json(self, message):
+        self.send_frame(0x1, json.dumps(message, separators=(",", ":")))
+
+    def close(self, code=1000, reason=""):
+        try:
+            self.send_frame(0x8, struct.pack("!H", code) + reason.encode("utf-8")[:123])
+        except Exception:
+            pass
+        self.abort()
+
+    def abort(self):
+        with self.send_lock:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                self.socket.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
+            self.socket.close()
+
+
+def _beavernet_api_request(api_key, method, path, data=None, timeout=30):
+    """Call the BeaverNet provider API with its common URL and authorization."""
+    error_info = {}
+    result = make_url_request(
+        _BEAVERNET_API_URL + path,
+        data,
+        method,
+        {"Authorization": "Bearer " + api_key},
+        timeout,
+        error_info,
+    )
+    return error_info.get("status"), result
+
+
+def _beavernet_error_message(result):
+    if isinstance(result, dict):
+        error = result.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])
+        if isinstance(error, str):
+            return error
+        if result.get("message"):
+            return str(result["message"])
+    return "unknown error"
+
+
+def _reconcile_beavernet_model(api_key, upstream_id, model_name, max_concurrency):
+    """Make an embedded-worker upstream contain exactly the loaded KoboldCpp model."""
+    quoted_upstream = urllib.parse.quote(upstream_id, safe="")
+    status, upstream = _beavernet_api_request(api_key, "GET", f"/upstreams/{quoted_upstream}")
+    if status != 200 or not isinstance(upstream, dict):
+        print_with_time(f"BeaverNet Worker - Could not read upstream models ({status}): {_beavernet_error_message(upstream)}")
+        return False
+
+    models = upstream.get("models") if isinstance(upstream.get("models"), list) else []
+    current_model = None
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        if model.get("model") == model_name:
+            current_model = model
+            continue
+        model_id = model.get("id")
+        if not model_id:
+            continue
+        quoted_model = urllib.parse.quote(str(model_id), safe="")
+        delete_status, delete_result = _beavernet_api_request(api_key, "DELETE", f"/upstreams/{quoted_upstream}/models/{quoted_model}")
+        if delete_status not in (200, 204, 404):
+            print_with_time(f"BeaverNet Worker - Could not remove stale model '{model.get('model')}' ({delete_status}): {_beavernet_error_message(delete_result)}")
+            return False
+        print_with_time(f"BeaverNet Worker - Removed stale model '{model.get('model')}'.")
+
+    if current_model is None:
+        add_status, add_result = _beavernet_api_request(
+            api_key,
+            "POST",
+            f"/upstreams/{quoted_upstream}/models",
+            {"model": model_name, "listed": True, "max_concurrency": max_concurrency},
+            timeout=120,
+        )
+        if add_status not in (200, 201):
+            print_with_time(f"BeaverNet Worker - Could not register model '{model_name}' ({add_status}): {_beavernet_error_message(add_result)}")
+            return False
+        print_with_time(f"BeaverNet Worker - Registered model '{model_name}'.")
+    elif not current_model.get("listed") or current_model.get("paused"):
+        model_id = current_model.get("id")
+        if not model_id:
+            print_with_time(f"BeaverNet Worker - Existing model '{model_name}' has no model id.")
+            return False
+        quoted_model = urllib.parse.quote(str(model_id), safe="")
+        patch_status, patch_result = _beavernet_api_request(
+            api_key,
+            "PATCH",
+            f"/upstreams/{quoted_upstream}/models/{quoted_model}",
+            {"listed": True, "paused": False},
+        )
+        if patch_status != 200:
+            print_with_time(f"BeaverNet Worker - Could not enable model '{model_name}' ({patch_status}): {_beavernet_error_message(patch_result)}")
+            return False
+        print_with_time(f"BeaverNet Worker - Enabled model '{model_name}'.")
+    else:
+        print_with_time(f"BeaverNet Worker - Model '{model_name}' is already registered.")
+
+    if current_model is not None:
+        model_id = current_model.get("id")
+        if not model_id:
+            print_with_time(f"BeaverNet Worker - Existing model '{model_name}' has no model id.")
+            return False
+        shared_limits = (((current_model.get("rateLimits") or {}).get("shared") or {}).get("own") or {})
+        if shared_limits.get("maxConcurrency") != max_concurrency:
+            rate_limits = {"max_concurrency": max_concurrency}
+            for api_name, response_name in (
+                ("per_minute", "perMinute"),
+                ("per_hour", "perHour"),
+                ("per_day", "perDay"),
+            ):
+                if shared_limits.get(response_name) is not None:
+                    rate_limits[api_name] = shared_limits[response_name]
+            quoted_model = urllib.parse.quote(str(model_id), safe="")
+            limit_status, limit_result = _beavernet_api_request(
+                api_key,
+                "PUT",
+                f"/upstreams/{quoted_upstream}/models/{quoted_model}/rate-limits/shared",
+                rate_limits,
+            )
+            if limit_status not in (200, 204):
+                print_with_time(f"BeaverNet Worker - Could not set model concurrency to {max_concurrency} ({limit_status}): {_beavernet_error_message(limit_result)}")
+                return False
+            print_with_time(f"BeaverNet Worker - Set model concurrency to {max_concurrency}.")
+
+    probe_status, probe_result = _beavernet_api_request(api_key, "POST", f"/upstreams/{quoted_upstream}/probe", {}, timeout=60)
+    if probe_status != 200:
+        print_with_time(f"BeaverNet Worker - Model registered, but refresh probe failed ({probe_status}): {_beavernet_error_message(probe_result)}")
+    return True
+
+
+def _beavernet_device_id(local_url):
+    machine = None
+    for filename in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        try:
+            with open(filename, encoding="utf-8") as file:
+                machine = file.read().strip()
+            if machine:
+                break
+        except OSError:
+            pass
+    if not machine and sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography") as key:
+                machine = winreg.QueryValueEx(key, "MachineGuid")[0]
+        except OSError:
+            pass
+    if not machine:
+        machine = platform.node() or "koboldcpp"
+    return hashlib.sha256(f"{machine}\n{local_url}".encode("utf-8")).hexdigest()
+
+
+class _BeaverNetLocalCall:
+    def __init__(self, websocket, local_url, method, path, headers, body, request_id, finished):
+        self.websocket = websocket
+        self.local = urllib.parse.urlsplit(local_url)
+        self.method = method
+        self.path = path
+        self.headers = headers
+        self.body = body
+        self.request_id = request_id
+        self.finished = finished
+        self.cancelled = False
+        self.connection = None
+
+    def cancel(self):
+        self.cancelled = True
+        connection = self.connection
+        if connection and connection.sock:
+            try:
+                connection.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def _send_error(self, kind, message):
+        if not self.cancelled:
+            self.websocket.send_json({"t": "error", "id": self.request_id, "kind": kind, "message": str(message)[:300]})
+
+    def run(self):
+        global password
+        completed = False
+        connection_type = http.client.HTTPSConnection if self.local.scheme == "https" else http.client.HTTPConnection
+        try:
+            if self.cancelled:
+                return
+            self.connection = connection_type(self.local.hostname, self.local.port, timeout=10)
+            try:
+                self.connection.connect()
+            except OSError as error:
+                self._send_error("connect", f"Can't reach local KoboldCpp: {error}")
+                return
+            if self.cancelled:
+                return
+            self.connection.sock.settimeout(None)
+            request_headers = {key: value for key, value in self.headers.items() if key in ("content-type", "accept", "x-beavernet-hop")}
+            request_headers["x-koboldcpp-background-worker"] = "beavernet"
+            if password:
+                request_headers["authorization"] = "Bearer " + password
+            self.connection.request(self.method, self.path, body=self.body or None, headers=request_headers)
+            response = self.connection.getresponse()
+            content_type = response.getheader("content-type")
+            response_headers = {"content-type": content_type} if content_type else {}
+            if self.cancelled:
+                return
+            self.websocket.send_json({"t": "head", "id": self.request_id, "status": response.status, "headers": response_headers})
+            read = getattr(response, "read1", None) or response.read
+            prefix = bytes((len(self.request_id),)) + self.request_id.encode("ascii")
+            while not self.cancelled:
+                chunk = read(64 * 1024)
+                if not chunk:
+                    break
+                self.websocket.send_frame(0x2, prefix + chunk)
+            if not self.cancelled:
+                self.websocket.send_json({"t": "end", "id": self.request_id})
+                completed = True
+        except Exception as error:
+            try:
+                self._send_error("local", f"Local KoboldCpp request failed: {error}")
+            except Exception:
+                pass
+        finally:
+            if self.connection:
+                try:
+                    self.connection.close()
+                except Exception:
+                    pass
+            self.finished(self, self.method, self.path, completed)
+
+
+def run_beavernet_worker(args, api_key, worker_slots=None):
+    """Minimal dependency-free BeaverNet agent for this KoboldCpp server."""
+    global exitcounter, friendlymodelname
+    server_url = _BEAVERNET_API_URL.replace("https://", "wss://", 1) + "/agent"
+    local_url = get_my_epurl()
+    local_size_limit = max(1, int(args.maxrequestsize or 32)) * 1024 * 1024
+    allowed_paths = {
+        "POST /v1/chat/completions",
+        "POST /v1/completions",
+        "POST /api/extra/tokencount",
+        "GET /v1/models",
+        "GET /api/extra/version",
+        "GET /api/extra/true_max_context_length",
+        "GET /props",
+    }
+    # determined upstream always for this api key. idea is that we'll reuse the same upstream for automated kcpp workers for this user.
+    # ofc they can always add their own upstream if they use drummer's standalone agent, but this prevents kcpp from accidentally messing with other upstreams
+    device_id = hashlib.sha256(f"kcpp_auto_upstream_for_{api_key}_{_beavernet_device_id(local_url)}".encode("utf-8")).hexdigest()
+    stop_codes = {4001, 4003, 4004, 4006, 4009}
+    if worker_slots is None:
+        worker_slots = getattr(args, "parallelrequests", 1)
+    max_inflight = max(1, min(64, int(worker_slots or 1)))
+    retry_delay = 1
+    announced_upstream = None
+    registration_lock = threading.Lock()
+    registered_model = [None]
+
+    def register_when_ready(upstream_id, model_name, models_ready, session_closed):
+        for _ in range(60):
+            if models_ready.wait(1):
+                break
+            if session_closed.is_set() or exitcounter >= 100:
+                return
+        else:
+            print_with_time("BeaverNet Worker - Initial model health check did not finish; automatic registration skipped.")
+            return
+        with registration_lock:
+            registration = (upstream_id, model_name, max_inflight)
+            if registered_model[0] == registration or session_closed.is_set() or exitcounter >= 100:
+                return
+            if _reconcile_beavernet_model(api_key, upstream_id, model_name, max_inflight):
+                registered_model[0] = registration
+
+    print(f"\n===\nEmbedded BeaverNet Worker Starting with {max_inflight} parallel request(s)...\n")
+    # Best-effort provider resume on boot; do not block startup or repeat on reconnect.
+    threading.Thread(
+        target=_beavernet_api_request,
+        args=(api_key, "PATCH", "/provider", {"status": "active"}),
+        daemon=True,
+    ).start()
+    while exitcounter < 100:
+        websocket = None
+        max_body_size = local_size_limit
+        calls = {}
+        calls_lock = threading.Lock()
+        pending = {}
+        draining = [False]
+        welcomed = False
+        models_ready = threading.Event()
+        session_closed = threading.Event()
+
+        def call_finished(call, method, path, completed, calls=calls, calls_lock=calls_lock,
+                          pending=pending, draining=draining, models_ready=models_ready):
+            with calls_lock:
+                if calls.get(call.request_id) is call:
+                    calls.pop(call.request_id)
+                idle = not calls and not pending
+            if completed and method == "GET" and path == "/v1/models":
+                models_ready.set()
+            if draining[0] and idle:
+                call.websocket.close(1001, "Drained")
+
+        try:
+            # Keep the conservative legacy ceiling until the server advertises its
+            # protocol limits. Request-body and WebSocket-frame limits are distinct.
+            websocket = _BeaverNetWebSocket(server_url, _BEAVERNET_INITIAL_MAX_FRAME_SIZE)
+            websocket.send_json({
+                "t": "hello",
+                "key": api_key,
+                "upstream": None,
+                "new": False,
+                "device": device_id,
+                "agent": {"name": "koboldcpp_embedded_worker", "version": KcppVersion},
+                "paths": sorted(allowed_paths),
+                "features": [],
+                "max_inflight": max_inflight,
+            })
+
+            while exitcounter < 100:
+                opcode, payload = websocket.recv_message()
+                if opcode == 0x2:
+                    if len(payload) < 2 or payload[0] == 0 or payload[0] > 64 or len(payload) < payload[0] + 1:
+                        websocket.close(4008, "Bad body frame")
+                        break
+                    id_length = payload[0]
+                    try:
+                        request_id = payload[1:1 + id_length].decode("ascii")
+                    except UnicodeDecodeError:
+                        websocket.close(4008, "Bad request id")
+                        break
+                    if request_id in pending:
+                        if not pending[request_id][2]:
+                            pending[request_id][1].extend(payload[1 + id_length:])
+                            if len(pending[request_id][1]) > max_body_size:
+                                pending[request_id][1].clear()
+                                pending[request_id][2] = True
+                    continue
+
+                try:
+                    message = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    websocket.close(4008, "Bad JSON")
+                    break
+                if not isinstance(message, dict) or not isinstance(message.get("t"), str):
+                    websocket.close(4008, "Bad control message")
+                    break
+                message_type = message["t"]
+
+                if message_type == "welcome":
+                    welcomed = True
+                    retry_delay = 1
+                    limits = message.get("limits") if isinstance(message.get("limits"), dict) else {}
+                    # max_in limits messages sent to BeaverNet, not incoming bodies.
+                    # Bodies may span many frames, up to our --maxrequestsize.
+                    if isinstance(limits.get("max_frame"), int) and limits["max_frame"] > 0:
+                        local_frame_limit = local_size_limit + _BEAVERNET_BODY_FRAME_OVERHEAD
+                        websocket.max_frame_size = min(local_frame_limit, limits["max_frame"])
+                    upstream = message.get("upstream") if isinstance(message.get("upstream"), dict) else {}
+                    upstream_id = upstream.get("id")
+                    upstream_name = upstream.get("label") or upstream.get("name") or upstream_id or "unknown"
+                    if announced_upstream != upstream_id:
+                        action = "Created upstream" if message.get("created") else "Connected as"
+                        print_with_time(f"BeaverNet Worker - {action} {upstream_name} ({upstream_id}).")
+                        announced_upstream = upstream_id
+                    else:
+                        print_with_time("BeaverNet Worker - Reconnected.")
+                    if isinstance(upstream_id, str) and upstream_id:
+                        model_name = textName if autoswapmode and textName is not None else friendlymodelname
+                        threading.Thread(
+                            target=register_when_ready,
+                            args=(upstream_id, model_name, models_ready, session_closed),
+                            daemon=True,
+                        ).start()
+                elif message_type == "request":
+                    request_id = message.get("id")
+                    if isinstance(request_id, str) and 1 <= len(request_id) <= 64:
+                        try:
+                            request_id.encode("ascii")
+                        except UnicodeEncodeError:
+                            websocket.close(4008, "Bad request id")
+                            break
+                        else:
+                            pending[request_id] = [message, bytearray(), False]
+                elif message_type == "body_end":
+                    request_id = message.get("id")
+                    request_data = pending.pop(request_id, None)
+                    if request_data is None:
+                        continue
+                    request, body, too_large = request_data
+                    method = request.get("method")
+                    path = request.get("path")
+                    route = f"{method} {path}"
+                    if too_large or route not in allowed_paths:
+                        reason = "Request body is too large" if too_large else f"Not allowed: {route}"
+                        websocket.send_json({"t": "error", "id": request_id, "kind": "refused", "message": reason})
+                        continue
+                    headers = request.get("headers") if isinstance(request.get("headers"), dict) else {}
+                    headers = {str(key).lower(): str(value) for key, value in headers.items()}
+                    with calls_lock:
+                        if len(calls) >= max_inflight or request_id in calls:
+                            call = None
+                        else:
+                            call = _BeaverNetLocalCall(websocket, local_url, method, path, headers, bytes(body), request_id, call_finished)
+                            calls[request_id] = call
+                    if call is None:
+                        websocket.send_json({"t": "error", "id": request_id, "kind": "refused", "message": "Worker is busy"})
+                    else:
+                        threading.Thread(target=call.run, daemon=True).start()
+                elif message_type == "cancel":
+                    request_id = message.get("id")
+                    pending.pop(request_id, None)
+                    with calls_lock:
+                        call = calls.pop(request_id, None)
+                        idle = not calls and not pending
+                    if call:
+                        call.cancel()
+                    if draining[0] and idle:
+                        websocket.close(1001, "Drained")
+                        break
+                elif message_type == "drain":
+                    draining[0] = True
+                    with calls_lock:
+                        idle = not calls and not pending
+                    if idle:
+                        websocket.close(1001, "Drained")
+                        break
+
+        except _BeaverNetWebSocketClosed as closed:
+            if exitcounter >= 100:
+                break
+            if closed.code in stop_codes:
+                hints = {
+                    4001: "The BeaverNet API key was rejected.",
+                    4003: "The BeaverNet upstream is unavailable.",
+                    4004: "The BeaverNet account has reached its upstream limit.",
+                    4006: "This BeaverNet upstream is connected from another machine.",
+                    4009: "This BeaverNet agent protocol version is no longer supported.",
+                }
+                print_with_time(f"BeaverNet Worker stopped: {hints[closed.code]}")
+                return
+            if closed.code == 1001:
+                retry_delay = 1
+            elif welcomed:
+                print_with_time(f"BeaverNet Worker disconnected{f' ({closed.code})' if closed.code else ''}; reconnecting in {retry_delay}s.")
+        except Exception as error:
+            if exitcounter < 100:
+                print_with_time(f"BeaverNet Worker connection failed: {error}. Retrying in {retry_delay}s.")
+        finally:
+            session_closed.set()
+            with calls_lock:
+                active_calls = list(calls.values())
+            for call in active_calls:
+                call.cancel()
+            if websocket:
+                websocket.abort()
+
+        if exitcounter >= 100:
+            break
+        for _ in range(retry_delay):
+            if exitcounter >= 100:
+                break
+            time.sleep(1)
+        retry_delay = min(retry_delay * 2, 30)
+
+    print_with_time("BeaverNet Worker Shutdown - Server Closing.")
 
 #A very simple and stripped down embedded horde worker with no dependencies
 def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_threads):
@@ -11228,7 +13146,11 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
 
     def submit_completed_generation(url, jobid, sessionstart, submit_dict):
         global exitcounter, punishcounter, session_kudos_earned, session_jobs, rewardcounter
-        reply = make_url_request_horde(url, submit_dict)
+        error_info = {}
+        reply = make_url_request_horde(url, submit_dict, error_info=error_info)
+        if not reply and "message" in submit_dict and error_info.get("rc") in ("ChatSubmitInvalid", "ChatSubmitNonconformant", "ChatModelMismatch"):
+            # A refused chat reply still needs to release its job.
+            reply = make_url_request_horde(url, {"id": jobid, "model_id": friendlymodelname, "state": "faulted", "fault_reason": "reply_refused"})
         if not reply:
             punishcounter += 1
             print_with_time(f"Worker {worker_id} - Error, Job submit failed.")
@@ -11253,15 +13175,163 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
                 if exitcounter > 1:
                     exitcounter -= 1
 
-    def make_url_request_horde(url, data, method='POST',addmykey=False):
+    def horde_headers(addmykey=False):
         global password
-        headers = headers = {"apikey": api_key,'User-Agent':'KoboldCppEmbeddedWorkerV2','Client-Agent':'KoboldCppEmbedWorker:2'}
+        headers = {"apikey": api_key,'User-Agent':'KoboldCppEmbeddedWorkerV2','Client-Agent':'KoboldCppEmbedWorker:2'}
         if addmykey and password!="":
             headers["Authorization"] = f"Bearer {password}"
-        ret = make_url_request(url, data, method, headers)
+        return headers
+
+    def make_url_request_horde(url, data, method='POST',addmykey=False,error_info=None):
+        ret = make_url_request(url, data, method, horde_headers(addmykey),
+            timeout=args.reqtimeout, error_info=error_info)
         if not ret:
             print(f"Worker {worker_id} - Make sure your Horde API key and worker name is valid!")
         return ret
+
+    def horde_chat_job(genurl, payload, jobid):
+        # Return a submit body, or None when Horde has already settled a cancelled job.
+        submit = {"id": jobid, "model_id": friendlymodelname, "state": "faulted"}
+        try:
+            messages_url = payload.pop("messages_url", None)
+            if messages_url:
+                with urllib.request.urlopen(messages_url, timeout=10) as response:
+                    source = gzip.GzipFile(fileobj=response) if response.headers.get('Content-Encoding', '').lower() == 'gzip' else response
+                    body = source.read(36 * 1024 * 1024 + 1)
+                if len(body) > 36 * 1024 * 1024:
+                    raise ValueError("messages exceed the 36 MiB limit")
+                payload["messages"] = json.loads(body)
+                if not isinstance(payload["messages"], list):
+                    raise ValueError("messages_url did not contain a messages array")
+
+            # Rough estimate of tokens to handle prompt_overflow_refused
+            count_payload = {key: copy.deepcopy(payload[key]) for key in ("messages", "tools", "response_format") if key in payload}
+            image_tokens = 0
+            for message in count_payload.get("messages", []):
+                if isinstance(message.get("content"), list):
+                    for part in message["content"]:
+                        if part.get("type") == "image_url":
+                            part["image_url"] = {} # Base64 size is unrelated to the image's token cost.
+                            image_tokens += 512
+            count_text = json.dumps(count_payload, ensure_ascii=False)
+            prompt_tokens = token_count_text(count_text, True)
+            if prompt_tokens < 0:
+                prompt_tokens = (len(count_text) + 2) // 3
+            prompt_tokens += 32 + 16 * len(count_payload.get("messages", [])) + image_tokens
+            output_tokens = int(payload.get("max_length", args.defaultgenamt))
+            if prompt_tokens + output_tokens > maxctx:
+                print_with_time(f"Worker {worker_id} - Chat job {jobid} estimated at {prompt_tokens} prompt + {output_tokens} output tokens exceeds configured context {maxctx}.")
+                submit["fault_reason"] = "prompt_overflow"
+                return submit
+
+            # Use the same context budget for local generation as for the overflow check.
+            payload["max_context_length"] = maxctx
+
+            # Tool parsing needs the complete reply. Ordinary non-streamed jobs also use JSON.
+            stream = payload.pop("stream_progress", False) is True and not payload.get("tools")
+            payload["stream"] = stream
+            if not stream:
+                generation = make_url_request_horde(genurl, payload, addmykey=True)
+            else:
+                payload["stream_options"] = {"include_usage": True}
+                message = {"role": "assistant", "content": "", "reasoning_content": ""}
+                generation = None
+                done = threading.Event()
+
+                def read_stream():
+                    nonlocal generation
+                    try:
+                        request = urllib.request.Request(genurl, data=json.dumps(payload).encode('utf-8'), headers=horde_headers(True))
+                        request.add_header('Content-Type', 'application/json')
+                        with urllib.request.urlopen(request, timeout=args.reqtimeout) as response:
+                            if 'text/event-stream' not in response.headers.get('Content-Type', ''):
+                                generation = json.loads(response.read())
+                                return
+                            finish_reason, usage = None, {}
+                            for line in response:
+                                if not line.startswith(b'data:'):
+                                    continue # Local chat SSE emits one JSON data line per event, plus keepalives.
+                                data = line[5:].strip()
+                                if data == b'[DONE]':
+                                    if finish_reason is not None:
+                                        generation = {"choices": [{"message": message, "finish_reason": finish_reason}], "usage": usage}
+                                        return
+                                    break
+                                event = json.loads(data)
+                                if event.get("error"):
+                                    raise ValueError(event["error"])
+                                usage = event.get("usage") or usage
+                                for choice in event.get("choices", []):
+                                    delta = choice.get("delta") or {}
+                                    if delta.get("tool_calls"):
+                                        raise ValueError("unexpected tool call in a text stream")
+                                    for key in ("content", "reasoning_content"):
+                                        message[key] += delta.get(key) or ""
+                                    finish_reason = choice.get("finish_reason") or finish_reason
+                            raise ValueError("chat stream ended before a completed reply")
+                    except Exception as e:
+                        print_with_time(f"Worker {worker_id} - Chat stream failed: {e}")
+                    finally:
+                        done.set()
+
+                reader = threading.Thread(target=read_stream, daemon=True)
+                reader.start()
+                offsets = {"content": 0, "reasoning_content": 0}
+                seq, cancelled = 1, False
+                try:
+                    while True:
+                        finished = done.wait(1)
+                        if finished and not generation:
+                            break
+                        # Strings are replaced by the reader; each slice is a stable prefix.
+                        delta = {key: message[key][offset:offset + 65536] for key, offset in offsets.items()}
+                        if not any(delta.values()):
+                            if finished:
+                                break
+                            continue
+                        progress = {"id": jobid, "seq": seq, "delta": delta}
+                        for attempt in range(3):
+                            error_info = {}
+                            ack = make_url_request(f'{cluster}/api/v2/generate/text/progress', progress, headers=horde_headers(), timeout=10, error_info=error_info)
+                            if ack is not None or error_info.get("status") in (400, 401, 403, 404, 409, 413):
+                                break
+                            if attempt < 2:
+                                time.sleep(1) # Retry the identical seq and delta, including after a lost acknowledgement.
+                        if not isinstance(ack, dict) or ack.get("accepted_seq") != seq:
+                            print_with_time(f"Worker {worker_id} - Chat progress stopped; will submit the final reply.")
+                            break
+                        if ack.get("cancelled") is True:
+                            cancelled = True
+                            make_url_request(f'{epurl}/api/extra/abort', {"genkey": payload["genkey"]}, headers=horde_headers(True), timeout=10)
+                            break
+                        for key in offsets:
+                            offsets[key] += len(delta[key])
+                        seq += 1
+                finally:
+                    reader.join() # No progress posts may outlive this job's final submission.
+                if cancelled:
+                    print_with_time(f"Worker {worker_id} - Chat job {jobid} cancelled by Horde.")
+                    return None
+
+            if not generation or generation.get("error"):
+                raise ValueError("backend did not return a chat completion")
+            choice = generation["choices"][0]
+            message = choice["message"]
+            finish_reason = choice["finish_reason"]
+            if finish_reason not in ("stop", "length", "tool_calls", "content_filter"):
+                raise ValueError(f"invalid finish_reason: {finish_reason}")
+            reply = {"role": "assistant", "content": message.get("content") or ""}
+            for key in ("tool_calls", "reasoning_content"):
+                if message.get(key):
+                    reply[key] = message[key]
+            for key in ("prompt_tokens", "completion_tokens", "reasoning_tokens"):
+                value = (generation.get("usage") or {}).get(key)
+                if value is not None:
+                    submit[key] = value
+            submit.update(message=reply, finish_reason=finish_reason, state="ok")
+        except Exception as e:
+            print_with_time(f"Worker {worker_id} - Chat job {jobid} failed: {e}")
+        return submit
 
     current_id = None
     current_payload = None
@@ -11269,7 +13339,7 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
     session_starttime = datetime.now()
     sleepy_counter = 0 #if this exceeds a value, worker becomes sleepy (slower)
     exitcounter = 0
-    print(f"===\nEmbedded Horde Worker '{worker_name}' Starting...\n(To use your own Horde Bridge/Scribe worker instead, don't set your API key)\n")
+    print(f"\n===\nEmbedded Horde Worker '{worker_name}' Starting...\n(To use your own Horde Bridge/Scribe worker instead, don't set your API key)\n")
     BRIDGE_AGENT = "KoboldCppEmbedWorker:2:https://github.com/LostRuins/koboldcpp"
     cluster = "https://aihorde.net"
     while exitcounter < 10:
@@ -11320,6 +13390,23 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
         }
         if parallel_batching_threads>1:
             gen_dict["threads"] = parallel_batching_threads
+
+        horde_ctxlimit = min(maxctx, maxctx if maxhordectx == 0 else maxhordectx)
+        horde_chat_limits = {
+            "max_context_length": horde_ctxlimit,
+            "max_length": maxhordelen,
+            "tools_max_temperature": tools_max_temperature,
+        }
+        gen_dict["chat_jobs"] = True
+        gen_dict["chat_features"] = ["seed", "presence_penalty", "tools", "json_object", "json_schema", "reasoning_effort"]
+        gen_dict["image_transports"] = ["messages_url"]
+        if has_vision_support:
+            gen_dict["chat_features"].append("vision")
+            gen_dict["image_transports"].append("base64")
+
+        gen_dict["chat_features"].append("prompt_overflow_refused")
+        gen_dict["chat_limits"] = dict(horde_chat_limits)
+        gen_dict["model_id"] = friendlymodelname
         pop = make_url_request_horde(f'{cluster}/api/v2/generate/text/pop',gen_dict)
         if not pop:
             punishcounter += 1
@@ -11337,15 +13424,22 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
         sleepy_counter = 0
         current_id = pop['id']
         current_payload = pop['payload']
+        is_chat_job = bool(pop.get('chat', False))
         print("") #empty newline
         print_with_time(f"Job {current_id} received from {cluster} for {current_payload.get('max_length',0)} tokens and {current_payload.get('max_context_length',0)} max context. Starting generation...")
 
         #do gen
+        submit_dict = None
         while exitcounter < 10:
             if parallel_batching_threads>1 or not modelbusy.locked():
                 #horde gets a genkey to avoid KCPP overlap
-                current_payload['genkey'] = f"HORDEREQ_{random.randint(100, 999)}"
-                current_generation = make_url_request_horde(f'{epurl}/api/v1/generate', current_payload, method='POST',addmykey=True)
+                current_payload['genkey'] = f"HORDEREQ_{current_id}" if is_chat_job else f"HORDEREQ_{random.randint(100, 999)}"
+                genurl = f'{epurl}/v1/chat/completions' if is_chat_job else f'{epurl}/api/v1/generate'
+                if is_chat_job:
+                    current_payload['is_chat_job'] = True
+                    submit_dict = horde_chat_job(genurl, current_payload, current_id)
+                    break # A failed chat job is faulted, never regenerated after publishing partial text.
+                current_generation = make_url_request_horde(genurl, current_payload, method='POST',addmykey=True)
                 if current_generation:
                     break
                 else:
@@ -11364,11 +13458,12 @@ def run_horde_worker(args, api_key, worker_name, worker_id, parallel_batching_th
                 "generation": current_generation["results"][0]["text"],
                 "state": "ok"
             }
+        elif not is_chat_job:
+            print_with_time(f"Worker {worker_id} - Error, Abandoned current job due to errors. Getting new job.")
+        if submit_dict is not None:
             submiturl = cluster + '/api/v2/generate/text/submit'
             submit_thread = threading.Thread(target=submit_completed_generation, args=(submiturl, current_id, session_starttime, submit_dict))
             submit_thread.start() #submit job in new thread so nothing is waiting
-        else:
-            print_with_time(f"Worker {worker_id} - Error, Abandoned current job due to errors. Getting new job.")
         current_id = None
         current_payload = None
         time.sleep(0.1)
@@ -11387,6 +13482,8 @@ def convert_invalid_args(args):
         dict = vars(args)
     if "usecuda" not in dict and "usecublas" in dict and dict["usecublas"]:
         dict["usecuda"] = dict["usecublas"]
+    if "whispermodel" in dict and dict["whispermodel"] and not dict.get("transcribemodel"):
+        dict["transcribemodel"] = dict["whispermodel"]
     if "usecuda" in dict and dict["usecuda"] and "lowvram" in dict["usecuda"]:
         dict["lowvram"] = True
     if "usecuda" in dict and dict["usecuda"] and "nommq" in dict["usecuda"]:
@@ -11460,6 +13557,13 @@ def convert_invalid_args(args):
         dict["jinja"] = True
     if "sdgendefaults" in dict and "gendefaults" not in dict:
         dict["gendefaults"] = dict["sdgendefaults"]
+    if "gendefaults" in dict and dict["gendefaults"]:
+        # legacy: the gendefaults field for custom sigma list aliases was named
+        # 'custom_sigmas', which collides with the flat sigma list accepted on the API
+        gend = parse_json_object(dict["gendefaults"], "gendefaults", silent=True)
+        if isinstance(gend, type({})) and isinstance(gend.get("custom_sigmas"), type({})) and "custom_sigma_aliases" not in gend:
+            gend["custom_sigma_aliases"] = gend.pop("custom_sigmas")
+            dict["gendefaults"] = json.dumps(gend)
     if "flashattention" in dict and "noflashattention" not in dict:
         dict["noflashattention"] = not dict["flashattention"]
     if "useswa" in dict and "noswa" not in dict:
@@ -11582,7 +13686,7 @@ def reload_from_new_args(newargs):
     try:
         args.istemplate = False
         newargs = convert_invalid_args(newargs)
-        protected_args = ["remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","allow_config_onready"]
+        protected_args = ["remotetunnel","showgui","port","host","port_param","admin","adminpassword","password","adminunloadtimeout","routermode","admindir","ssl","nocertify","benchmark","prompt","config","baseconfig","downloaddir","rpcmode","rpchost","rpcport","rpcdevice","rpccache","allow_config_onready"]
         for key, value in newargs.items(): #do not overwrite certain values
             if key == "onready" and getattr(args, "allow_config_onready", False):
                 setattr(args, key, value)
@@ -11697,6 +13801,7 @@ def convert_args_to_template(savdict):
     savdict["threads"] = -1
     savdict["hordekey"] = ""
     savdict["hordeworkername"] = ""
+    savdict["beavernetkey"] = ""
     savdict["sdthreads"] = 0
     savdict["maingpu"] = -1
     savdict["sdmaingpu"] = -1
@@ -11818,7 +13923,7 @@ def downloader_internal(input_url, output_filename, capture_output, min_file_siz
             if not non_writable:
                 output_filename = filename
             else:
-                exe_dir = os.path.dirname(sys.executable if getattr(sys, 'frozen', False) else __file__)
+                exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else getdirpath()
                 output_filename = os.path.join(exe_dir, filename)
     incomplete_dl_exist = (os.path.exists(output_filename+".aria2") and os.path.getsize(output_filename+".aria2") > 16)
     if os.path.exists(output_filename) and os.path.getsize(output_filename) > min_file_size and not incomplete_dl_exist:
@@ -11934,11 +14039,12 @@ def analyze_gguf_model_wrapper(filename=""):
 
 
 def get_kobold_agent_path():
-    base_path = getattr(sys, '_MEIPASS', os.path.abspath(os.path.dirname(__file__)))
+    base_path = getattr(sys, '_MEIPASS', getdirpath())
     return os.path.join(base_path, "kcpp_agent.py")
 
 
-def run_bundled_kobold_agent(base_url=None, api_key=None, load_session=None):
+def run_bundled_kobold_agent(base_url=None, api_key=None, load_session=None,
+                             request_timeout=None, no_certify=False, disable_view_image=False):
     """Run the bundled agent script inside a frozen KoboldCpp process."""
     agent_path = get_kobold_agent_path()
     if not os.path.isfile(agent_path):
@@ -11955,12 +14061,20 @@ def run_bundled_kobold_agent(base_url=None, api_key=None, load_session=None):
             sys.argv.extend(["--api-key", api_key])
         if load_session:
             sys.argv.extend(["--load-session", load_session])
+        if request_timeout is not None:
+            sys.argv.extend(["--request-timeout", str(request_timeout)])
+        if no_certify:
+            sys.argv.append("--nocertify")
+        if disable_view_image:
+            sys.argv.append("--disable-view-image")
         kcpp_agent.main()
     finally:
         sys.argv = old_argv
 
 
-def launch_kobold_agent_terminal(base_url=None, api_key=None, same_terminal=False, load_session=None):
+def launch_kobold_agent_terminal(base_url=None, api_key=None, same_terminal=False,
+                                 load_session=None, request_timeout=None,
+                                 no_certify=False, disable_view_image=False):
     """Run the agent in a new or existing terminal, using the bundled runner when frozen."""
     agent_path = get_kobold_agent_path()
     if not os.path.isfile(agent_path):
@@ -11976,6 +14090,12 @@ def launch_kobold_agent_terminal(base_url=None, api_key=None, same_terminal=Fals
         command.extend(["--agent-api-key" if is_frozen else "--api-key", api_key])
     if load_session:
         command.extend(["--agentload" if is_frozen else "--load-session", load_session])
+    if request_timeout is not None:
+        command.extend(["--reqtimeout" if is_frozen else "--request-timeout", str(request_timeout)])
+    if no_certify:
+        command.append("--nocertify")
+    if disable_view_image:
+        command.append("--agent-disable-view-image" if is_frozen else "--disable-view-image")
 
     try:
         if same_terminal:
@@ -12072,12 +14192,38 @@ def launch_kobold_agent_terminal(base_url=None, api_key=None, same_terminal=Fals
                 print("Cannot launch Kobold Agent: no supported terminal emulator was found.")
             manual_command = ([sys.executable, "--run-bundled-agent"] if is_frozen
                               else [sys.executable, agent_path])
+            if request_timeout is not None:
+                manual_command.extend(["--reqtimeout" if is_frozen else "--request-timeout",
+                                       str(request_timeout)])
+            if no_certify:
+                manual_command.append("--nocertify")
             print(f"Try running this in an existing terminal: {shlex.join(manual_command)}")
             return False
         return True
     except Exception as e:
         print(f"Cannot launch Kobold Agent: {e}")
         return False
+
+
+def launch_kobold_agent_after_mcp_load(
+    mcp_load_thread, base_url=None, api_key=None, same_terminal=False, load_session=None,
+    request_timeout=None, no_certify=False, disable_view_image=False
+):
+    """Briefly wait for a complete MCP tool list, then launch regardless."""
+    if mcp_load_thread is not None:
+        if mcp_load_thread.is_alive():
+            print("Waiting for MCP servers to finish loading before launching KoboldCpp Agent...")
+        mcp_load_thread.join(timeout=MCP_AGENT_LAUNCH_WAIT_SECONDS)
+        if mcp_load_thread.is_alive():
+            print(
+                f"MCP servers are still loading after {MCP_AGENT_LAUNCH_WAIT_SECONDS} seconds; "
+                "launching KoboldCpp Agent anyway. Use /clear after loading finishes "
+                "to refresh MCP tools."
+            )
+    return launch_kobold_agent_terminal(
+        base_url, api_key, same_terminal, load_session, request_timeout, no_certify,
+        disable_view_image
+    )
 
 
 def register_koboldcpp():
@@ -12154,7 +14300,7 @@ def load_mcp_async(args):
                 try:
                     init_payload = {
                         "jsonrpc": "2.0",
-                        "id": random.randint(100000, 999999),
+                        "id": random.randint(1000000, 9999999),
                         "method": "initialize",
                         "params": {
                             "protocolVersion": "2024-11-05",
@@ -12168,7 +14314,7 @@ def load_mcp_async(args):
                     }
                     toolget_payload = {
                         "jsonrpc": "2.0",
-                        "id": random.randint(100000, 999999),
+                        "id": random.randint(1000000, 9999999),
                         "method": "tools/list",
                         "params": {}
                     }
@@ -12226,12 +14372,21 @@ def main(launch_args, default_args):
     args = launch_args #note: these are NOT shared with the child processes!
 
     if args.run_bundled_agent:
-        run_bundled_kobold_agent(args.agent_base_url, args.agent_api_key, args.agentload)
+        run_bundled_kobold_agent(
+            args.agent_base_url, args.agent_api_key, args.agentload, args.reqtimeout,
+            args.nocertify, args.agent_disable_view_image
+        )
         return
 
-    standalone_agent_args = cli_arg_overrides and cli_arg_overrides <= {"agent", "agentload"}
+    standalone_agent_args = cli_arg_overrides and cli_arg_overrides <= {
+        "agent", "agentload", "reqtimeout", "nocertify"
+    }
     if args.agent and (len(sys.argv) == 2 or standalone_agent_args):
-        launch_kobold_agent_terminal(load_session=args.agentload)
+        launch_kobold_agent_terminal(
+            load_session=args.agentload,
+            request_timeout=args.reqtimeout,
+            no_certify=args.nocertify,
+        )
         return
 
     if (args.version) and len(sys.argv) <= 2:
@@ -12387,7 +14542,7 @@ def main(launch_args, default_args):
 
     if not args.admin: #run in single process mode
         if args.remotetunnel and not args.prompt and not args.benchmark and not args.cli:
-            setuptunnel(global_memory, True if args.sdmodel else False, True if (args.musicdiffusion or args.musicllm or args.ttsmodel) else False)
+            setuptunnel(global_memory, True if args.sdmodel else False, True if (args.musicdiffusion or args.musicllm or args.ttsmodel or args.transcribemodel) else False)
         kcpp_main_process(args,global_memory,using_gui_launcher)
         if global_memory["input_to_exit"]:
             print("===")
@@ -12399,7 +14554,7 @@ def main(launch_args, default_args):
             global_memory = mp_manager.dict({"tunnel_url": "", "restart_target":"", "input_to_exit":False, "load_complete":False, "restart_override_base_config":"", "last_active_timestamp":datetime.now(), "triggered_sleeping":False, "current_model":initial_model, "base_config":"", "swapReqType": None, "loadedReqTypes": [], "autoswapmode": False})
 
             if args.remotetunnel and not args.prompt and not args.benchmark and not args.cli:
-                setuptunnel(global_memory, True if args.sdmodel else False, True if (args.musicdiffusion or args.musicllm or args.ttsmodel) else False)
+                setuptunnel(global_memory, True if args.sdmodel else False, True if (args.musicdiffusion or args.musicllm or args.ttsmodel or args.transcribemodel) else False)
 
             # invoke the main koboldcpp process
             original_args = copy.deepcopy(args)
@@ -12440,13 +14595,13 @@ def main(launch_args, default_args):
                     restart_override_base_config = global_memory["restart_override_base_config"]
                     activity = global_memory.copy()
                     last_active = activity["last_active_timestamp"]
-                    if last_active and args.adminunloadtimeout>0 and not activity.get("active_requests", 0):
+                    if not restart_target and admin_idle_timeout_expired(activity, args.adminunloadtimeout, datetime.now()):
                         curtime = datetime.now()
                         elapsedtime = curtime - last_active
                         time_since_last_active = elapsedtime.total_seconds()
                         if time_since_last_active > args.adminunloadtimeout:
                             if args.autoswapmode:
-                                if global_memory["swapReqType"] is not None and global_memory["swapReqType"] != "nomodel":
+                                if activity.get("loadedReqTypes"):
                                     print(f"[Unload Timeout] Inactive for over {time_since_last_active}s, unloading models via autoswap...")
                                     global_memory["swapReqType"] = "nomodel"
                                     global_memory["triggered_sleeping"] = True
@@ -12613,7 +14768,7 @@ def mk_lora_info(imgloras, multipliers):
 
 autoswap_model_fields = {
     "text": ["model", "model_param", "lora", "mmproj", "draftmodel"],
-    "stt": ["whispermodel"],
+    "stt": ["transcribemodel", "transcribealigner"],
     "tts": ["ttsmodel", "ttswavtokenizer"],
     "embed": ["embeddingsmodel"],
     "music": ["musicllm", "musicembeddings", "musicdiffusion", "musicvae"],
@@ -12622,7 +14777,7 @@ autoswap_model_fields = {
 
 autoswap_primary_fields = {
     "text": ["model", "model_param"],
-    "stt": ["whispermodel"],
+    "stt": ["transcribemodel"],
     "tts": ["ttsmodel"],
     "embed": ["embeddingsmodel"],
     "music": ["musicllm", "musicdiffusion"],
@@ -12684,6 +14839,7 @@ def disableSwappedFieldsInConfig(args, swapReqType):
 def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     global embedded_kailite, embedded_kcpp_docs, embedded_kcpp_sdui, embedded_kailite_gz, embedded_kcpp_docs_gz, embedded_kcpp_sdui_gz, embedded_lcpp_ui_gz, embedded_musicui, embedded_musicui_gz, start_time, exitcounter, global_memory, using_gui_launcher
     global libname, args, friendlymodelname, friendlysdmodelname, fullsdmodelpath, password, fullwhispermodelpath, ttsmodelpath, embeddingsmodelpath, musicdiffusionmodelpath, musicllmmodelpath, friendlyembeddingsmodelname, has_audio_support, has_vision_support, cached_chat_template, cached_jinja_kwargs, cached_sd_info, preloaded_custom_jinja
+    global cached_eos_token
 
     start_server = True
 
@@ -12700,6 +14856,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
 
 
     global autoswapmode, textName, sttName, ttsName, embedName, musicName, imageName, mmprojName
+    global autoswap_music, imglora_preload, imglora_bypath, imglora_name2path
+    autoswap_music = {}
     autoswapmode = False
     textName = None
     mmprojName = None
@@ -12719,8 +14877,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                 tempName = os.path.basename(os.path.abspath(args.mmproj))
                 tempName = os.path.splitext(tempName)[0]
                 mmprojName = sanitize_string(tempName)
-        if args.whispermodel and args.whispermodel!="":
-            tempName = os.path.basename(os.path.abspath(args.whispermodel))
+        if args.transcribemodel and args.transcribemodel!="":
+            tempName = os.path.basename(os.path.abspath(args.transcribemodel))
             tempName = os.path.splitext(tempName)[0]
             sttName = sanitize_string(tempName)
         if args.ttsmodel and args.ttsmodel!="":
@@ -12731,14 +14889,21 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
             tempName = os.path.basename(os.path.abspath(args.embeddingsmodel))
             tempName = os.path.splitext(tempName)[0]
             embedName = sanitize_string(tempName)
-        if args.musicdiffusion and args.musicdiffusion!="":
-            tempName = os.path.basename(os.path.abspath(args.musicdiffusion))
+        if args.musicdiffusion or args.musicllm:
+            # Preserve advertised capabilities before inactive model paths are cleared.
+            autoswap_music = {
+                'llm': bool(args.musicllm),
+            }
+            tempName = os.path.basename(os.path.abspath(args.musicdiffusion or args.musicllm))
             tempName = os.path.splitext(tempName)[0]
             musicName = sanitize_string(tempName)
         if args.sdmodel and args.sdmodel!="":
             tempName = os.path.basename(os.path.abspath(args.sdmodel))
             tempName = os.path.splitext(tempName)[0]
             imageName = sanitize_string(tempName)
+            # Directory discovery does not require loading the image model.
+            imglora_preload, imglora_bypath, imglora_name2path = mk_lora_info(
+                sanitize_lora_list(args.sdlora), sanitize_lora_multipliers(args.sdloramult))
         if global_memory["swapReqType"] is not None:
             disableSwappedFieldsInConfig(args, global_memory["swapReqType"])
         else:
@@ -12788,7 +14953,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         global chatcompl_adapter, chatcompl_adapter_list
         ccadapter_path = None
         canload = False
-        adapt_dir = os.path.join(os.path.abspath(os.path.dirname(__file__)), 'kcpp_adapters')
+        adapt_dir = os.path.join(getdirpath(), 'kcpp_adapters')
         adapt_dir = adapt_dir if os.path.isdir(adapt_dir) else None
         if isinstance(args.chatcompletionsadapter, str) and os.path.exists(args.chatcompletionsadapter):
             ccadapter_path = os.path.abspath(args.chatcompletionsadapter)
@@ -12884,10 +15049,14 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         dlfile = download_model_from_url(args.mmproj,[".gguf"],min_file_size=500000)
         if dlfile:
             args.mmproj = dlfile
-    if args.whispermodel and args.whispermodel!="":
-        dlfile = download_model_from_url(args.whispermodel,[".gguf",".bin"],min_file_size=500000)
+    if args.transcribemodel and args.transcribemodel!="":
+        dlfile = download_model_from_url(args.transcribemodel,[".gguf",".bin"],min_file_size=500000)
         if dlfile:
-            args.whispermodel = dlfile
+            args.transcribemodel = dlfile
+    if args.transcribealigner and args.transcribealigner!="":
+        dlfile = download_model_from_url(args.transcribealigner,[".gguf"],min_file_size=500000)
+        if dlfile:
+            args.transcribealigner = dlfile
     if args.draftmodel and args.draftmodel!="":
         dlfile = download_model_from_url(args.draftmodel,[".gguf"],min_file_size=500000)
         if dlfile:
@@ -12922,9 +15091,9 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         if dlfile:
             args.musicvae = dlfile
     if args.mcpfile and args.mcpfile!="":
-        dlfile = download_model_from_url(args.mcpfile,[".json"],min_file_size=64)
-        if dlfile:
-            args.mcpfile = dlfile
+        if args.mcpfile.lower().startswith(("http://", "https://")):
+            print("Remote MCP configuration URLs are not supported. Please use a local JSON file.")
+            args.mcpfile = ""
     if args.jinjatemplate and args.jinjatemplate!="":
         dlfile = download_model_from_url(args.jinjatemplate,[".jinja"],min_file_size=64)
         if dlfile:
@@ -13061,7 +15230,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
             if args.gpulayers==-1 and args.model_param and os.path.exists(args.model_param):
                 if (not args.usecpu) and ((args.usecuda is not None) or (args.usevulkan is not None) or sys.platform=="darwin"):
                     if MaxMemory[0] > 0:
-                        extract_modelfile_params(args.model_param,args.sdmodel,args.whispermodel,args.mmproj,args.draftmodel,args.ttsmodel if args.ttsgpu else "",args.embeddingsmodel if args.embeddingsgpu else "", args.musicllm, args.musicdiffusion)
+                        extract_modelfile_params(args.model_param,args.sdmodel,args.transcribemodel,args.transcribealigner,args.mmproj,args.draftmodel,args.ttsmodel if args.ttsgpu else "",args.embeddingsmodel if args.embeddingsgpu else "", args.musicllm, args.musicdiffusion, args.musicvae)
                         layeramt = autoset_gpu_layers(args.contextsize,args.sdquant,args.batchsize,args.musiclowvram)
                         print(f"Auto Recommended GPU Layers: {layeramt}")
                         args.gpulayers = layeramt
@@ -13100,15 +15269,20 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     if args.password and args.password!="":
         password = args.password.strip()
 
-    print(args)
+    safe_args = argparse.Namespace(**vars(args))
+    for secret_key in ("password", "adminpassword", "hordekey", "beavernetkey", "agent_api_key"):
+        if getattr(safe_args, secret_key, None):
+            setattr(safe_args, secret_key, "***")
+    print(safe_args)
     print("==========")
 
     #if RPC Host mode is specified
     if args.rpcmode=="host":
         rpc_endpt = f"{args.rpchost}:{args.rpcport}"
         rpc_devices = args.rpcdevice
+        rpc_cache_dir = prepare_rpc_cache_dir(args.rpccache)
         print(f"Initialize RPC server as host mode at {rpc_endpt}.")
-        handle.launch_rpc_server(rpc_endpt.encode("UTF-8"),rpc_devices.encode("UTF-8"))
+        handle.launch_rpc_server(rpc_endpt.encode("UTF-8"),rpc_devices.encode("UTF-8"),rpc_cache_dir.encode("UTF-8"))
         time.sleep(1)
         return
 
@@ -13183,6 +15357,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         if args.model_param:
             ctbytes = handle.get_chat_template()
             cached_chat_template = ctypes.string_at(ctbytes).decode("UTF-8","ignore")
+            eos_bytes = handle.get_eos_token_text() if hasattr(handle, "get_eos_token_text") else b""
+            cached_eos_token = eos_bytes.decode("UTF-8", "ignore")
             if cached_chat_template != "" and (chatcompl_adapter_list is not None and isinstance(chatcompl_adapter_list, list)):
                 for entry in chatcompl_adapter_list:
                     if all(s in cached_chat_template for s in entry['search']):
@@ -13224,7 +15400,6 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
             imgphotomaker = ""
             imgupscaler = ""
             imgaudiovae = ""
-            global imglora_preload, imglora_bypath, imglora_name2path
             imglora_preload, imglora_bypath, imglora_name2path = mk_lora_info(args.sdlora, args.sdloramult)
             if args.sdvae:
                 if os.path.exists(args.sdvae):
@@ -13273,24 +15448,42 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                 exitcounter = 999
                 exit_with_error(3,"Could not load image model: " + imgmodel)
 
-    #handle whisper model
-    if args.whispermodel and args.whispermodel!="":
-        whispermodel = args.whispermodel
+    #handle audio transcription model
+    if args.transcribealigner and not args.transcribemodel:
+        if args.ignoremissing:
+            print("Ignoring --transcribealigner because no --transcribemodel was specified.")
+            args.transcribealigner = None
+        else:
+            exitcounter = 999
+            exit_with_error(2,"--transcribealigner requires --transcribemodel.")
+    if args.transcribemodel and args.transcribemodel!="":
+        whispermodel = args.transcribemodel
         if not whispermodel or not os.path.exists(whispermodel):
             if args.ignoremissing:
-                print(f"Ignoring missing whisper model file: {whispermodel}")
-                args.whispermodel = None
+                print(f"Ignoring missing transcription model file: {whispermodel}")
+                args.transcribemodel = None
             else:
                 exitcounter = 999
-                exit_with_error(2,f"Cannot find whisper model file: {whispermodel}")
+                exit_with_error(2,f"Cannot find transcription model file: {whispermodel}")
         else:
             whispermodel = os.path.abspath(whispermodel)
             fullwhispermodelpath = whispermodel
-            loadok = whisper_load_model(whispermodel)
-            print("Load Whisper Model OK: " + str(loadok))
+            alignermodel = args.transcribealigner
+            if alignermodel and not os.path.exists(alignermodel):
+                if args.ignoremissing:
+                    print(f"Ignoring missing transcription aligner model file: {alignermodel}")
+                    alignermodel = ""
+                    args.transcribealigner = None
+                else:
+                    exitcounter = 999
+                    exit_with_error(2,f"Cannot find transcription aligner model file: {alignermodel}")
+            if alignermodel:
+                alignermodel = os.path.abspath(alignermodel)
+            loadok = whisper_load_model(whispermodel, alignermodel)
+            print("Load Audio Transcription Model OK: " + str(loadok))
             if not loadok:
                 exitcounter = 999
-                exit_with_error(3,"Could not load whisper model: " + whispermodel)
+                exit_with_error(3,"Could not load audio transcription model: " + whispermodel)
 
     #handle tts model
     if args.ttsmodel and args.ttsmodel!="":
@@ -13356,6 +15549,24 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                 if not loadok:
                     exitcounter = 999
                     exit_with_error(3, "Could not load Music LLM model!")
+        elif mu_has_llm and mu_has_vae and not mu_has_embed and not mu_has_diff:
+            paths_to_check = [args.musicllm, args.musicvae]
+            if not all(os.path.exists(p) for p in paths_to_check):
+                if args.ignoremissing:
+                    print("Ignoring missing YuE2 LLM/VAE model files!")
+                    args.musicllm = None
+                    args.musicvae = None
+                else:
+                    exitcounter = 999
+                    exit_with_error(2, "Cannot find required YuE2 LLM/VAE model files!")
+            else:
+                musicllmpath = os.path.abspath(args.musicllm)
+                musicvaepath = os.path.abspath(args.musicvae)
+                loadok = music_load_model(musicllmpath, "", "", musicvaepath)
+                print("Load YuE2 Music Models OK: " + str(loadok))
+                if not loadok:
+                    exitcounter = 999
+                    exit_with_error(3, "Could not load YuE2 music models!")
         elif mu_has_diff:
             if not (mu_has_embed and mu_has_vae):
                 exitcounter = 999
@@ -13400,6 +15611,8 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                        {"find":"<p id=\"tempgtloadtxt\">Loading...</p>","replace":"<p id=\"tempgtloadtxt\">Loading...<br>(If load fails, try <a class=\"color_blueurl\" href=\"/noscript\">KoboldCpp NoScript mode</a> instead, or adding /noscript at this url.)</p>"}]
             embedded_kailite = embedded_kailite.decode("UTF-8","ignore")
             for p in patches:
+                if password and '/noscript' in p["replace"]:
+                    continue
                 embedded_kailite = embedded_kailite.replace(p["find"], p["replace"])
             embedded_kailite = embedded_kailite.encode()
             embedded_kailite_gz = gzip.compress(embedded_kailite)
@@ -13435,7 +15648,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         with open(os.path.join(embddir, "kcpp_musicui.embd"), mode='rb') as f:
             embedded_musicui = f.read()
             embedded_musicui_gz = gzip.compress(embedded_musicui)
-            if args.musicllm or args.musicdiffusion or args.ttsmodel:
+            if args.musicllm or args.musicdiffusion or args.ttsmodel or args.transcribemodel:
                 print("Embedded MusicUI loaded.")
     except Exception:
         print("Could not find Embedded MusicUI.")
@@ -13443,8 +15656,9 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
     # load all TTS audio files
     if args.ttsmodel or ttsName is not None:
         try:
-            global voicebank, voicelist
+            global voicebank, voice_transcript_cache, voicelist
             voicebank = {}
+            voice_transcript_cache = {}
             voicecount = 0
             voicelist = []
 
@@ -13464,7 +15678,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
 
             if args.ttsdir and os.path.isdir(args.ttsdir):
                 for filename in os.listdir(args.ttsdir):
-                    if filename.lower().endswith((".mp3", ".wav")):
+                    if filename.lower().endswith((".mp3", ".wav", ".flac")):
                         full_path = os.path.join(args.ttsdir, filename)
                         with open(full_path, "rb") as f:
                             encoded = base64.b64encode(f.read()).decode("utf-8")
@@ -13475,8 +15689,12 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         except Exception:
             print("Could not load TTS voices.")
 
+    mcp_load_thread = None
     if args.mcpfile and isinstance(args.mcpfile, str):
-        threading.Thread(target=load_mcp_async, args=(args,), daemon=True).start()
+        mcp_load_thread = threading.Thread(
+            target=load_mcp_async, args=(args,), daemon=True
+        )
+        mcp_load_thread.start()
         time.sleep(0.2) # short delay to allow get_capabilities to work
 
     # print enabled modules
@@ -13542,7 +15760,7 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
             print(f"Starting llama.cpp secondary WebUI at {endpoint_url}/lcpp/")
             if args.sdmodel:
                 print(f"StableUI is available at {endpoint_url}/sdui/")
-            if args.musicdiffusion or args.musicllm or args.ttsmodel:
+            if args.musicdiffusion or args.musicllm or args.ttsmodel or args.transcribemodel:
                 print(f"MusicUI is available at {endpoint_url}/musicui/")
         elif global_memory:
             val = global_memory["tunnel_url"]
@@ -13554,8 +15772,10 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                 print(f"Starting llama.cpp secondary WebUI at {endpoint_url}/lcpp/")
                 if args.sdmodel:
                     print(f"StableUI is available at {endpoint_url}/sdui/")
-                if args.musicdiffusion or args.musicllm or args.ttsmodel:
+                if args.musicdiffusion or args.musicllm or args.ttsmodel or args.transcribemodel:
                     print(f"MusicUI is available at {endpoint_url}/musicui/")
+        if global_memory is not None:
+            global_memory["last_active_timestamp"] = datetime.now()
             global_memory["load_complete"] = True
         if args.launch:
             def launch_browser_thread():
@@ -13571,11 +15791,21 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                 agent_host = f"[{agent_host}]"
             agent_base_url = f"{httpsaffix}://{agent_host}:{displayedport}/v1"
 
+        horde_enabled = bool(args.hordekey and args.hordeworkername)
+        beavernet_enabled = bool(args.beavernetkey)
+        configured_worker_slots = max(1, int(args.parallelrequests or 1))
+        batching_available = continuous_batching_python_eligible({}, 1) and handle.batch_generate_enabled()
+        total_worker_slots = configured_worker_slots if batching_available else 1
+        horde_worker_slots = total_worker_slots
+        beavernet_worker_slots = total_worker_slots
+        if horde_enabled and beavernet_enabled:
+            beavernet_worker_slots = max(1, total_worker_slots // 2)
+            horde_worker_slots = max(1, total_worker_slots - beavernet_worker_slots)
+            print(f"Sharing {total_worker_slots} parallel request slot(s): Horde {horde_worker_slots}, BeaverNet {beavernet_worker_slots}.")
+
         if args.hordekey and args.hordekey!="":
             if args.hordeworkername and args.hordeworkername!="":
-                workers_to_use = 1
-                if args.parallelrequests:
-                    workers_to_use = args.parallelrequests if (args.parallelrequests>1) else 1
+                workers_to_use = horde_worker_slots
                 for w in range(0,workers_to_use):
                     wid = (w+1)
                     print(f"Launching horde worker {wid}...")
@@ -13584,6 +15814,11 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
                     horde_thread.start()
             else:
                 print("Horde worker could not start. You need to specify a horde worker name with --hordeworkername")
+
+        if args.beavernetkey:
+            print("Launching BeaverNet worker...")
+            beavernet_thread = threading.Thread(target=run_beavernet_worker, args=(args, args.beavernetkey, beavernet_worker_slots), daemon=True)
+            beavernet_thread.start()
 
     #if post-ready script specified, execute it
     if args.onready:
@@ -13714,18 +15949,19 @@ def kcpp_main_process(launch_args, g_memory=None, gui_launcher=False):
         on_server_ready = None
         if agent_base_url:
             def on_server_ready():
+                success = launch_kobold_agent_after_mcp_load(
+                    mcp_load_thread,
+                    agent_base_url,
+                    args.password,
+                    same_terminal=args.cli,
+                    load_session=args.agentload,
+                    request_timeout=args.reqtimeout,
+                    no_certify=args.nocertify,
+                    disable_view_image=not (has_vision_support or (autoswapmode and mmprojName is not None)),
+                )
                 if args.cli:
-                    if args.mcpfile:
-                        time.sleep(2)
-                    success = launch_kobold_agent_terminal(agent_base_url, args.password, same_terminal=True, load_session=args.agentload)
                     raise SystemExit(0 if success else 1)
-                if args.mcpfile:
-                    agent_timer = threading.Timer(
-                        2, launch_kobold_agent_terminal, args=(agent_base_url, args.password), kwargs={"load_session": args.agentload}
-                    )
-                    agent_timer.start()
-                    return True
-                return launch_kobold_agent_terminal(agent_base_url, args.password, load_session=args.agentload)
+                return success
         asyncio.run(RunServerMultiThreaded(args.host, args.port, KcppServerRequestHandler, on_server_ready))
     else:
         # Flush stdout for previous win32 issue so the client can see output.
@@ -13795,7 +16031,7 @@ if __name__ == '__main__':
     advparser.add_argument("--foreground", help="Windows only. Sends the terminal to the foreground every time a new prompt is generated. This helps avoid some idle slowdown issues.", action='store_true')
     advparser.add_argument("--gendefaults", metavar=('{"parameter":"value",...}'), help="Sets extra default parameters for some fields in API requests, as a JSON string.", default="")
     advparser.add_argument("--gendefaultsoverwrite", help="Allow the gendefaults parameters to overwrite the original value in API payloads.", action='store_true')
-    advparser.add_argument("--genlimit","--promptlimit", help="Sets the maximum number of generated tokens, it will restrict all generations to this or lower. Also usable with --prompt or --benchmark.",metavar=('[token limit]'), type=int, default=0)
+    advparser.add_argument("--genlimit","--promptlimit", help="Sets the maximum number of generated tokens, it will restrict all generations to this or lower. Also usable with --prompt or --benchmark. If you're looking to increase the default token limit, use --defaultgenamt instead.",metavar=('[token limit]'), type=int, default=0)
     advparser.add_argument("--highpriority", help="Experimental flag. If set, increases the process CPU priority, potentially speeding up generation. Use caution.", action='store_true')
     advparser.add_argument("--ignoremissing", help="Ignores all missing non-essential files, just skipping them instead.", action='store_true')
     advparser.add_argument("--jinja", "--jinja_tools", "--jinja-tools", "--jinjatools", dest="jinja", help="Enables Jinja chat template formatting, including tool calls. Falls back to universal formatting if Jinja fails.", action='store_true')
@@ -13805,11 +16041,14 @@ if __name__ == '__main__':
     advparser.add_argument("--lora", help="GGUF models only, applies a lora file on top of model.", metavar=('[lora_filename]'), nargs='+')
     advparser.add_argument("--loramult", metavar=('[amount]'), help="Multiplier for the Text LORA model to be applied.", type=float, default=1.0)
     advparser.add_argument("--lowvram","-nkvo","--no-kv-offload", help="If supported by the backend, do not offload KV to GPU (lowvram mode). Not recommended, will be slow.", action='store_true')
+    advparser.add_argument("--noopoffload", "--no-op-offload", "-noo", dest="no_op_offload", help="GGUF models only. Disable offloading host tensor operations to the GPU. Model layer and KV cache offloading are controlled separately.", action='store_true')
     advparser.add_argument("--maingpu","--main-gpu","-mg", help="Only used in a multi-gpu setup. Sets the index of the main GPU that will be used.",metavar=('[Device ID]'), type=int, default=-1)
     advparser.add_argument("--maxrequestsize", metavar=('[size in MB]'), help="Specify a max request payload size. Any requests to the server larger than this size will be dropped. Do not change if unsure.", type=int, default=32)
     advparser.add_argument("--mcpfile", metavar=('[mcp json file]'), help="Specify path to mcp.json which contains the Cladue Desktop compatible MCP server config.", default="")
     advparser.add_argument("--mmproj", metavar=('[filename]'), help="Select a multimodal projector file for vision models.", default="")
     advparser.add_argument("--mmprojcpu","--no-mmproj-offload", help="Force CLIP for Vision mmproj always on CPU.", action='store_true')
+    advparser.add_argument("--lazy-mode", "--lazymode", dest="lazy_mode", choices=["auto", "on", "off"], default="auto", help="On-demand reading of architecture-marked tensors such as Qwen PLE embeddings: auto for tensors larger than 4 GiB, on to force lazy reading, off to keep them resident (default=auto).")
+    advparser.add_argument("--moe-cache-mib", "--moecache", dest="moe_cache_mib", type=check_range(int, 0, 2147483647), default=0, metavar="MiB", help="Experimental GPU cache size in MiB for CPU-resident MoE experts. Split among GPUs like layers. Uses additional VRAM; combine with --moecpu or --autofit (default=0, disabled).")
     advparser.add_argument("--moecpu","--n-cpu-moe", "-ncmoe", metavar=('[layers affected]'), help="Keep the Mixture of Experts (MoE) weights of the first N layers in the CPU. If no value is provided, applies to all layers.", nargs='?', const=999, type=int, default=0)
     advparser.add_argument("--ffncpu","--n-cpu-ffn", "-ncffn", metavar=('[layers affected]'), help="Keep the dense FFN weights of the first N layers in the CPU. If no value is provided, applies to all layers.", nargs='?', const=999, type=int, default=0)
     advparser.add_argument("--moeexperts", metavar=('[num of experts]'), help="How many experts to use for MoE models (default=follow gguf)", type=int, default=-1)
@@ -13829,7 +16068,8 @@ if __name__ == '__main__':
     advparser.add_argument("--overridenativecontext", help="Overrides the native trained context of the loaded model with a custom value to be used for Rope scaling.",metavar=('[trained context]'), type=int, default=0)
     advparser.add_argument("--overridetensors","--override-tensor","-ot", metavar=('[tensor name pattern=buffer type]'), help="Override selected backend for specific tensors matching tensor_name_regex_pattern=buffer_type, same as in llama.cpp.", default="")
     advparser.add_argument("--parallelrequests","--continuous-batching","--contbatch", help="Allows multiple text and multimodal generation requests to be processed in parallel (Experimental).", metavar=('[slots]'), type=check_range(int,0,32), default=1)
-    advparser.add_argument("--password", metavar=('[API key]'), help="Enter a password required to use this instance. This key will be required for all text endpoints. Image endpoints are not secured. Can also be set with env var KCPP_PASSWORD", default=os.getenv('KCPP_PASSWORD',None))
+    advparser.add_argument("--paralleltotalcontext","--parallel-total-context", help="Sets the total shared KV cache size in tokens for parallel requests. Defaults to --contextsize when unset; lower values are raised to --contextsize.", metavar=('[tokens]'), type=check_range(int,0,2147483647), default=0)
+    advparser.add_argument("--password", metavar=('[API key]'), help="Require a Bearer API key for generation endpoints and disable NoScript mode. Can also be set with env var KCPP_PASSWORD", default=os.getenv('KCPP_PASSWORD',None))
     advparser.add_argument("--preloadstory", metavar=('[savefile]'), help="Configures a prepared story json save file to be hosted on the server, which frontends (such as KoboldAI Lite) can access over the API.", default="")
     advparser.add_argument("--prompt","-p", metavar=('[prompt]'), help="Passing a prompt string triggers a direct inference, loading the model, outputs the response to stdout and exits. Can be used alone or with benchmark.", type=str, default="")
     advparser.add_argument("--quantkv", help="Sets the KV cache data type quantization, options are f16/bf16/q8_0/q5_1/q4_0. Requires Flash Attention for full effect, otherwise only K cache is quantized.",metavar=('[quantization level f16/bf16/q8_0/q5_1/q4_0]'), type=str, choices=["f16","bf16","q8_0","q5_1","q4_0","0","1","2","3"], default="f16")
@@ -13867,6 +16107,9 @@ if __name__ == '__main__':
     hordeparsergroup.add_argument("--hordemaxctx", metavar=('[amount]'), help="Sets the maximum context length your worker will accept from an AI Horde job. If 0, matches main context limit.", type=int, default=0)
     hordeparsergroup.add_argument("--hordegenlen", metavar=('[amount]'), help="Sets the maximum number of tokens your worker will generate from an AI horde job.", type=int, default=0)
 
+    beavernetparsergroup = parser.add_argument_group('BeaverNet Worker Commands')
+    beavernetparsergroup.add_argument("--beavernetkey", metavar=('[apikey]'), help="Sets your BeaverNet provider API key and enables the embedded BeaverNet worker.", default="")
+
     sdparsergroup = parser.add_argument_group('Image Generation Commands')
     sdparsergroup.add_argument("--sdaudiovae", metavar=('[filename]'), help="Specify an image generation audio VAE for LTX2.3 video generation.", default="")
     sdparsergroup.add_argument("--sdclamped", metavar=('[maxres]'), help="If specified, limit generation steps and image size for shared use. Accepts an extra optional parameter that indicates maximum resolution (eg. 768 clamps to 768x768, min 512px, disabled if 0).", nargs='?', const=512, type=int, default=0)
@@ -13894,22 +16137,23 @@ if __name__ == '__main__':
     sdparsergroup.add_argument("--sdvaedevice", metavar=('[Device ID]'), help=f"VAE device for image generation. GPU index, -1 or 'main' for the main GPU, or 'CPU' (default: {default_sdvaedevice}).", type=sd_get_device_number, default=None)
     sdparsergroup.add_argument("--sdvramlimit", metavar=('[limit MB]'), help="If set, prevent VRAM usage from image gen from using more than this many MB.", type=int, default=0)
 
-    whisperparsergroup = parser.add_argument_group('Whisper Transcription Commands')
-    whisperparsergroup.add_argument("--whispermodel", metavar=('[filename]'), help="Specify a Whisper .bin model to enable Speech-To-Text transcription.", default="")
+    whisperparsergroup = parser.add_argument_group('Audio Transcription Commands')
+    whisperparsergroup.add_argument("--transcribemodel", metavar=('[filename]'), help="Specify a Whisper .bin or Audio.cpp ASR .gguf for speech-to-text, or SheetSage2 .gguf for music-to-ABC transcription.", default="")
+    whisperparsergroup.add_argument("--transcribealigner", metavar=('[filename]'), help="Optional Qwen3 or MMS Forced Aligner GGUF used for word timestamps.", default="")
 
     ttsparsergroup = parser.add_argument_group('TTS Narration Commands')
     ttsparsergroup.add_argument("--ttsmodel", metavar=('[filename]'), help="Specify the TTS Text-To-Speech GGUF model.", default="")
-    ttsparsergroup.add_argument("--ttswavtokenizer", metavar=('[filename]'), help="Specify the WavTokenizer GGUF model.", default="")
+    ttsparsergroup.add_argument("--ttswavtokenizer", "--ttsmmproj", dest="ttswavtokenizer", metavar=('[filename]'), help="Specify the extra TTS GGUF (WavTokenizer or audio projector).", default="")
     ttsparsergroup.add_argument("--ttsgpu", help="Use the GPU for TTS.", action='store_true')
-    ttsparsergroup.add_argument("--ttsmaxlen", help="Limit number of audio tokens generated with TTS.",  type=int, default=default_ttsmaxlen)
+    ttsparsergroup.add_argument("--ttsmaxlen", help="Limit number of words generated with TTS.",  type=int, default=default_ttsmaxlen)
     ttsparsergroup.add_argument("--ttsthreads", metavar=('[threads]'), help="Use a different number of threads for TTS if specified. Otherwise, has the same value as --threads.", type=int, default=0)
     ttsparsergroup.add_argument("--ttsdir", metavar=('[directory]'), help="Select directory containing voices for voice cloning.", default="")
 
     musicparsergroup = parser.add_argument_group('Music Gen Commands')
-    musicparsergroup.add_argument("--musicllm", metavar=('[filename]'), help="Select music LLM model (e.g acestep-5Hz-lm-0.6B)", default="")
+    musicparsergroup.add_argument("--musicllm", metavar=('[filename]'), help="Select music LLM model (e.g. ACE-Step LM or yue2-3b-q8_0.gguf)", default="")
     musicparsergroup.add_argument("--musicembeddings", metavar=('[filename]'), help="Select music embedding model (e.g Qwen3-Embedding-0.6B)", default="")
     musicparsergroup.add_argument("--musicdiffusion", metavar=('[filename]'), help="Select music diffusion (DiT) model (e.g acestep-v15-turbo)", default="")
-    musicparsergroup.add_argument("--musicvae", metavar=('[filename]'), help="Select music VAE model", default="")
+    musicparsergroup.add_argument("--musicvae", metavar=('[filename]'), help="Select music VAE model (e.g. yue2-vae-f16.gguf)", default="")
     musicparsergroup.add_argument("--musiclowvram", help="Unload music models when not in use", action='store_true')
 
     embeddingsparsergroup = parser.add_argument_group('Embeddings Model Commands')
@@ -13923,6 +16167,7 @@ if __name__ == '__main__':
     rpcgroupA.add_argument("--rpcport", metavar=('[portnumber]'), help=f"RPC host mode only. Port for RPC server to listen on (default: {default_rpc_port}).", default=default_rpc_port, type=int)
     rpcgroup.add_argument("--rpchost", metavar=('[IP address]'), help="RPC host mode only. IP address for RPC server to listen on. Use 0.0.0.0 for all interfaces, 127.0.0.1 for localhost only.", default="0.0.0.0", type=str)
     rpcgroup.add_argument("--rpcdevice", metavar=('<dev1,dev2,..>'), help="RPC host mode only. Set specific devices to use for RPC server. Comma separated. Overrides normal RPC device choices.", default="")
+    rpcgroup.add_argument("--rpccache", metavar="<directory>", help="RPC host mode only. Cache large weight tensors received from clients in the explicitly provided directory, so reloading the same model skips sending them over the network. Cache files are never deleted, and any connected client can write to the cache, so only use with trusted clients.", default="")
     rpcgroupA.add_argument("--rpctargets", metavar=('[remotehost1:port1,remotehost2:port2]'), help="RPC connect mode only. Specify a comma separated list of remote RPC endpoints to connect to e.g. 127.0.0.1:5551,127.0.0.1:5552", default="", type=str)
 
     admingroup = parser.add_argument_group('Administration Commands')
@@ -13939,6 +16184,7 @@ if __name__ == '__main__':
     deprecatedgroup = parser.add_argument_group('Deprecated Commands, DO NOT USE!')
     deprecatedgroup.add_argument("--hordeconfig", help=argparse.SUPPRESS, nargs='+')
     deprecatedgroup.add_argument("--sdconfig", help=argparse.SUPPRESS, nargs='+')
+    deprecatedgroup.add_argument("--whispermodel", help=argparse.SUPPRESS, metavar=('[filename]'))
     compatgroup.add_argument("--noblas", help=argparse.SUPPRESS, action='store_true')
     compatgroup3.add_argument("--nommap","--no-mmap", help=argparse.SUPPRESS, action='store_true')
     deprecatedgroup.add_argument("--nopipelineparallel", help=argparse.SUPPRESS, action='store_true') #now to automatically enable when ubatch < batchsize and multigpu
@@ -13946,7 +16192,7 @@ if __name__ == '__main__':
     deprecatedgroup.add_argument("--sdnotile", help=argparse.SUPPRESS, action='store_true') # legacy option, see sdtiledvae
     deprecatedgroup.add_argument("--sdt5xxl", help=argparse.SUPPRESS, metavar=('[filename]')) # legacy option, see sdllm
     deprecatedgroup.add_argument("--sdvaecpu", help=argparse.SUPPRESS, action='store_true') # legacy option, see sdvaedevice
-    deprecatedgroup.add_argument("--sdclipgpu", help=argparse.SUPPRESS, action='store_true') # legacy option, see sdclipgpu
+    deprecatedgroup.add_argument("--sdclipgpu", help=argparse.SUPPRESS, action='store_true') # legacy option, see sdclipdevice
     deprecatedgroup.add_argument("--forceversion", help=argparse.SUPPRESS, action='store_true') #no longer used
     deprecatedgroup.add_argument("--sdgendefaults", help=argparse.SUPPRESS, action='store_true') # legacy option, see gendefaults
     deprecatedgroup.add_argument("--flashattention","--flash-attn","-fa", help=argparse.SUPPRESS, action='store_true') #flash attention now default on
@@ -13958,6 +16204,7 @@ if __name__ == '__main__':
     internalgroup.add_argument("--run-bundled-agent", "--run-agent", dest="run_bundled_agent", help=argparse.SUPPRESS, action='store_true')
     internalgroup.add_argument("--agent-base-url", help=argparse.SUPPRESS, default=None)
     internalgroup.add_argument("--agent-api-key", help=argparse.SUPPRESS, default=None)
+    internalgroup.add_argument("--agent-disable-view-image", help=argparse.SUPPRESS, action='store_true')
 
     launch_args = parser.parse_args()
     cli_arg_overrides = get_cli_arg_overrides(parser)

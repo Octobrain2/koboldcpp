@@ -197,9 +197,9 @@ extern "C"
         }
     }
 
-    bool launch_rpc_server(const char * endpoint, const char * devices)
+    bool launch_rpc_server(const char * endpoint, const char * devices, const char * cache_dir)
     {
-        return host_rpc_server(endpoint,devices);
+        return host_rpc_server(endpoint,devices,cache_dir);
     }
 
     bool sd_load_model(const sd_load_model_inputs inputs)
@@ -210,7 +210,7 @@ extern "C"
     {
         return sdtype_generate(inputs);
     }
-    sd_generation_outputs sd_upscale(const sd_upscale_inputs inputs)
+    sd_generation_outputs sd_upscale_image(const sd_upscale_inputs inputs)
     {
         return sdtype_upscale(inputs);
     }
@@ -239,6 +239,10 @@ extern "C"
     {
         return whispertype_generate(inputs);
     }
+    bool whisper_is_speech_model_loaded()
+    {
+        return whispertype_is_speech_model_loaded();
+    }
 
     bool tts_load_model(const tts_load_model_inputs inputs)
     {
@@ -247,6 +251,10 @@ extern "C"
     tts_generation_outputs tts_generate(const tts_generation_inputs inputs)
     {
         return ttstype_generate(inputs);
+    }
+    bool tts_requires_reference_text(const tts_generation_inputs inputs)
+    {
+        return ttstype_requires_reference_text(inputs);
     }
 
     bool embeddings_load_model(const embeddings_load_model_inputs inputs)
@@ -265,6 +273,10 @@ extern "C"
     music_generation_outputs music_generate(const music_generation_inputs inputs)
     {
         return musictype_generate(inputs);
+    }
+    const char * music_get_family()
+    {
+        return musictype_get_family();
     }
 
     const char * new_token(int idx) {
@@ -360,6 +372,12 @@ extern "C"
     const char* get_chat_template() {
         chat_template = gpttype_get_chat_template();
         return chat_template.c_str();
+    }
+
+    const char* get_eos_token_text() {
+        static std::string eos_token;
+        eos_token = gpttype_get_eos_token_text();
+        return eos_token.c_str();
     }
 
     static std::string parsed_tool_calls = "";

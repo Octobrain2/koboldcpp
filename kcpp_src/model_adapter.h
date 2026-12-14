@@ -84,6 +84,7 @@ ModelLoadResult gpttype_load_model(const load_model_inputs inputs, FileFormat in
 generation_outputs gpttype_generate(const generation_inputs inputs);
 bool gpttype_generate_abort();
 std::string gpttype_get_chat_template();
+std::string gpttype_get_eos_token_text();
 std::string gpttype_parse_chat_tool_calls(const std::string & generated_text,
                                           const std::string & tools_json,
                                           const std::string & chat_template,
@@ -108,7 +109,7 @@ std::vector<int> gpttype_get_token_arr(const std::string & input, bool addbos);
 std::string gpttype_detokenize(const std::vector<int> & input, bool render_special);
 const std::vector<TopPicksData> gpttype_get_top_picks_data();
 
-bool host_rpc_server(std::string endpoint, std::string devices);
+bool host_rpc_server(std::string endpoint, std::string devices, std::string cache_dir);
 
 bool sdtype_load_model(const sd_load_model_inputs inputs);
 sd_generation_outputs sdtype_generate(const sd_generation_inputs inputs);
@@ -120,15 +121,18 @@ void sdtype_abort_generation();
 
 bool whispertype_load_model(const whisper_load_model_inputs inputs);
 whisper_generation_outputs whispertype_generate(const whisper_generation_inputs inputs);
+bool whispertype_is_speech_model_loaded();
 
 bool ttstype_load_model(const tts_load_model_inputs inputs);
 tts_generation_outputs ttstype_generate(const tts_generation_inputs inputs);
+bool ttstype_requires_reference_text(const tts_generation_inputs inputs);
 
 bool embeddingstype_load_model(const embeddings_load_model_inputs inputs);
 embeddings_generation_outputs embeddingstype_generate(const embeddings_generation_inputs inputs);
 
 bool musictype_load_model(const music_load_model_inputs inputs);
 music_generation_outputs musictype_generate(const music_generation_inputs inputs);
+const char * musictype_get_family();
 
 void timer_start();
 double timer_check();
@@ -142,6 +146,8 @@ int ArrFindIndexOf(const std::vector<int> targetArray, const std::vector<int> se
 FileFormat check_file_format(const std::string & fname, FileFormatExtraMeta * fileformatmeta);
 void ContextFastForward(std::vector<int> &current_context_tokens, std::vector<int> &embd_inp, int &n_past, std::vector<int> &last_n_tokens, const int nctx, std::vector<int> &smartcontext, const bool useSmartContext, const bool requireFullSubset, const int minimum_to_proceed, const int minimum_input_to_keep);
 bool gguf_tensor_exists(const std::string & filename, std::string tensor_name, bool exactmatch);
+std::string gguf_get_string(const std::string & filename, const std::string & key);
+bool gguf_get_bool(const std::string & filename, const std::string & key);
 std::string gguf_get_model_arch(const std::string & filename);
 
 size_t gpttype_calc_new_state_kv();

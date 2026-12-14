@@ -4,6 +4,7 @@
 
 #include "core/util.h"
 #include "hf_tokenizer.h"
+#include "kcpp_sd_extensions.h"
 
 TokenizerConfig::TokenizerConfig(const char* config) {
     if (!config || !*config) {
@@ -51,6 +52,7 @@ std::shared_ptr<Tokenizer> TokenizerConfig::create(Slot slot, int64_t embedding_
     if (!has(slot)) {
         return nullptr;
     }
+    const bool in_memory = kcpp_sd::in_memory_file_get(paths_[slot]).has_value();
     try {
         auto tokenizer = std::make_shared<HFTokenizer>(paths_[slot]);
         tokenizer->set_padding(padding_id, pad_left);
@@ -60,9 +62,16 @@ std::shared_ptr<Tokenizer> TokenizerConfig::create(Slot slot, int64_t embedding_
         }
         used_[slot]         = true;
         const char* names[] = {"main", "clip-l", "clip-g"};
-        LOG_INFO("using external tokenizer (%s): %s", names[slot], paths_[slot].c_str());
+        if (in_memory) {
+            LOG_INFO("using in-memory tokenizer (%s): %s", names[slot], paths_[slot].c_str());
+        } else {
+            LOG_INFO("using external tokenizer (%s): %s", names[slot], paths_[slot].c_str());
+        }
         return tokenizer;
     } catch (const std::exception& error) {
+        if (in_memory) {
+            throw std::runtime_error("failed to load in-memory tokenizer '" + paths_[slot] + "': " + error.what());
+        }
         throw std::runtime_error("failed to load tokenizer '" + paths_[slot] + "': " + error.what());
     }
 }
