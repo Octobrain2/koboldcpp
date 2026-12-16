@@ -1099,6 +1099,7 @@ def init_library():
     handle.get_last_process_time.restype = ctypes.c_float
     handle.get_last_token_count.restype = ctypes.c_int
     handle.get_last_input_count.restype = ctypes.c_int
+    handle.get_last_read_count.restype = ctypes.c_int
     handle.get_last_seed.restype = ctypes.c_int
     handle.get_last_draft_success.restype = ctypes.c_int
     handle.get_last_draft_failed.restype = ctypes.c_int
@@ -2410,6 +2411,13 @@ def normalize_sampler_order(value):
         return None
     return list(value)
 
+def prompt_details(prompttokens, read):
+    # OpenAI's usage.prompt_tokens_details: the prompt tokens reused rather than
+    # read again. Left out when the count is not known, never sent as 0. (ZBot)
+    if read is None or read < 0:
+        return {}
+    return {"prompt_tokens_details": {"cached_tokens": max(0, prompttokens - read)}}
+
 def generate(genparams, stream_flag=False):
     global maxctx, args, currentusergenkey, totalgens, pendingabortkey
 
@@ -2692,7 +2700,7 @@ def generate(genparams, stream_flag=False):
                 if sindex != -1 and trim_str!="":
                     outstr = outstr[:sindex]
                     stopseq_hit = trim_str
-        return {"text":outstr,"status":ret.status,"stopreason":ret.stopreason,"stopseq_hit":stopseq_hit,"prompt_tokens":ret.prompt_tokens, "completion_tokens": ret.completion_tokens}
+        return {"text":outstr,"status":ret.status,"stopreason":ret.stopreason,"stopseq_hit":stopseq_hit,"prompt_tokens":ret.prompt_tokens, "completion_tokens": ret.completion_tokens, "read_tokens": (-1 if batch_request_id >= 0 else handle.get_last_read_count())}
 
 def continuous_batching_python_eligible(genparams, api_format):
     if not args.parallelrequests or args.parallelrequests <= 1 or api_format <= 0:
@@ -6753,7 +6761,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             res = {"data": {"seqs": [recvtxt]}}
         elif api_format == 3:
             res = {"id": cmpl_id, "object": "text_completion", "created": int(time.time()), "model": modelNameToReturn,
-                   "usage": {"prompt_tokens": prompttokens, "completion_tokens": comptokens, "total_tokens": (prompttokens+comptokens)},
+                   "usage": {"prompt_tokens": prompttokens, "completion_tokens": comptokens, "total_tokens": (prompttokens+comptokens), **prompt_details(prompttokens, genout.get("read_tokens"))},
                    "choices": [{"text": recvtxt, "index": 0, "finish_reason": currfinishreason, "logprobs":logprobsdict}]}
         elif api_format == 4: #chat completions
             ccmsg = {"role": "assistant", "content": recvtxt, "tool_calls": tool_calls}
@@ -6762,7 +6770,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
             else:
                 ccmsg["content"] = reasoningtxt + (recvtxt if recvtxt else "")
             res = {"id": chatcmpl_id, "object": "chat.completion", "created": int(time.time()), "model": modelNameToReturn,
-                   "usage": {"prompt_tokens": prompttokens, "completion_tokens": comptokens, "total_tokens": (prompttokens+comptokens)},
+                   "usage": {"prompt_tokens": prompttokens, "completion_tokens": comptokens, "total_tokens": (prompttokens+comptokens), **prompt_details(prompttokens, genout.get("read_tokens"))},
                    "choices": [{"index": 0, "message": ccmsg, "finish_reason": currfinishreason, "logprobs":logprobsdict}]}
         elif api_format == 5: # interrogation
             res = {"caption": end_trim_to_sentence(recvtxt)}
@@ -7426,7 +7434,7 @@ class KcppServerRequestHandler(http.server.SimpleHTTPRequestHandler):
                     if api_format == 4 or api_format == 3:  # if oai chat, send last [DONE] message consistent with openai format
                         strop = genparams.get("stream_options",None)
                         if (strop and strop.get("include_usage",False)):  # Send a final chunk with usage info, only if requested
-                            usage_obj = {"prompt_tokens": prompttokens, "completion_tokens": current_token, "total_tokens": (prompttokens + current_token)}
+                            usage_obj = {"prompt_tokens": prompttokens, "completion_tokens": current_token, "total_tokens": (prompttokens + current_token), **prompt_details(prompttokens, -1 if using_batch_stream else handle.get_last_read_count())}
                             if api_format == 4:
                                 usage_str = json.dumps({"id":chatcmpl_id,"object":"chat.completion.chunk","created":int(time.time()),"model":modelNameToReturn,"choices":[],"usage":usage_obj})
                             else:

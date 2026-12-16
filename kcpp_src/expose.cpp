@@ -337,6 +337,9 @@ extern "C"
     int get_last_input_count() {
         return last_input_count;
     }
+    int get_last_read_count() {
+        return last_read_count;
+    }
     int get_last_seed()
     {
         return last_seed;

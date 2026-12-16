@@ -348,6 +348,7 @@ extern float last_eval_time;
 extern float last_process_time;
 extern int last_token_count;
 extern int last_input_count;
+extern int last_read_count;
 extern int last_seed;
 extern int total_gens;
 extern int total_img_gens;

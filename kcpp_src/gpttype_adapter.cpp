@@ -90,6 +90,7 @@ float last_process_time = 0;
 float last_eval_time = 0;
 int last_token_count = 0;
 int last_input_count = 0;
+int last_read_count = -1; //prompt tokens the last generation had to read (ZBot)
 int last_seed = -1;
 int total_gens = 0;
 int last_draft_success = 0;
@@ -7571,6 +7572,7 @@ static bool smartcache_switch_slot(int slot, bool is_recurrent = false)
 
 generation_outputs gpttype_generate(const generation_inputs inputs)
 {
+    last_read_count = -1;
     BatchLegacyGuard batch_legacy_guard;
     generation_outputs output;
 
@@ -8391,6 +8393,7 @@ generation_outputs gpttype_generate(const generation_inputs inputs)
 
     remaining_tokens = kcpp_data->n_predict;
     int input_consumed = 0;
+    last_read_count = (int)embd_inp.size(); //what reuse left to read
     std::mt19937 rng(kcpp_data->seed);
 
     //do some reservation so we don't have to realloc
